@@ -2,8 +2,10 @@
 
 이 폴더 하나만 받으면 됩니다. 순서대로 따라 하세요.
 
-> 깃허브에서 받을 때: 이 브랜치(`feat/maze-handoff-1204`)에서 Code → Download ZIP 으로 받아 `handoff/maze_robot` 폴더만 쓰면 됩니다. 음성 모델(약 2.3 GB)은 용량 때문에 빠져 있고 `0_setup.bat` 이 자동으로 받습니다 (인터넷 필요).
+> 깃허브에서 받을 때: 레포 첫 화면(main)에서 Code → Download ZIP 으로 받아 `handoff/maze_robot` 폴더만 쓰면 됩니다. 음성 모델(약 2.3 GB)은 용량 때문에 빠져 있고 `0_setup.bat` 이 자동으로 받습니다 (인터넷 필요).
 > 오늘까지 한 일과 시뮬 결과: `WORKLOG_1204.md`
+
+> AI 도우미(오르카 등)로 진행하면: "handoff/maze_robot/AGENTS.md 를 읽고 그대로 한 단계씩 안내하면서 진행해 줘" 라고만 하면 됩니다.
 
 ## 빠른 순서 (자세한 건 아래)
 
