@@ -1,0 +1,9 @@
+ultralytics==8.4.204
+qwen-asr==0.0.6
+openai-whisper==20250625
+sounddevice==0.5.6
+pyserial==3.5
+numpy
+opencv-python
+pillow
+matplotlib
