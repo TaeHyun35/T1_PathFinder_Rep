@@ -189,6 +189,27 @@ class Mission:
         self.log.write(t=round(self.t(), 2), ev="state", frm=self.state, to=state, why=why)     # 12/03: 성능 지표용
         self._st_hist = getattr(self, "_st_hist", [(0.0, self.state)]) + [(self.t(), state)]
         self.state, self.sub, self.sub_t = state, None, self.clock.now()
+        if self.cfg["mission"].get("fist_travel"):
+            self.hand_pose(1 if state in ("CLOSE", "PUSH") else 0)
+
+    def hand_pose(self, want):
+        """12/04 1안: 주먹(0)으로 다니다가 카드 앞(CLOSE/PUSH)에서 검지(1)만 펴서 앞으로 밀어 누름. 바뀔 때만 보냄.
+        길 계산은 손을 편 길이(31 cm) 기준 그대로 -> 주먹이면 벽과 더 여유."""
+        if self.world is not None or getattr(self, "_hand_now", None) == want:
+            return
+        try:
+            self.car.stop()                          # 손 바꾸는 동안 (약 0.3초) 서 있기
+            hc = self.cfg.get("hand", {})
+            if want == 1 and hasattr(self.hand, "send") and "open" in hc:
+                pose = list(hc.get("curl", [130, 20, 20, 20, 20]))
+                pose[1] = hc.get("push_index", hc["open"][1])    # 검지 최대로 펴기 (hand_index.py 로 각도 정함)
+                self.hand.send(pose)
+            else:
+                self.hand.digit(want)
+            self._hand_now = want
+            self.say("손: " + ("검지 펴기" if want else "주먹"))
+        except Exception as e:
+            self.say(f"손 바꾸기 실패: {e}")
 
     # ---------- 보기 ----------
     def perceive(self, force=False):
@@ -927,6 +948,7 @@ class Mission:
         if best[3] < (0.55 if force else 0.6) or (not force and (abs(dth_) > 60 or dxy > 0.5 or (abs(dth_) > 20 and best[3] < 0.8))):
             if force:
                 self.say(f"출발 사진과 다시 맞추기 실패 (맞춤 {best[3]:.2f}) -> 그대로")
+                self.start_fit_bad = True            # 12/04: --tour-only 는 이러면 안 움직이고 끝냄
             return
         if force or abs(dth_) > 2 or dxy > 0.03:
             self.say(f"출발 사진으로 위치 바로잡음: 방향 {dth_:+.1f}도, 위치 {dxy * 100:.0f}cm (맞춤 {best[3]:.2f})")
@@ -1355,6 +1377,22 @@ class Mission:
         m = len(best) // 2
         return self.kn.snap_card(self.kmaze, xs[m], ys[m], fx[m], fy[m])
 
+    # 12/04: 지도 따라 미로만 한 바퀴 (--tour-only). 카드 보려고 멈추는 둘러보기 22자리 대신 통로를 지나가는 자리만
+    #  (known_tour.json 의 자리/방향 중에서 골라 손이 안 닿는 방향 그대로 씀). 멈춰 보기 없음, 출발점 오면 끝.
+    TOUR_ONLY = [(0.2, 0.7, 45.0), (0.2, 0.3, 0.0), (0.6, 0.2, 45.0), (0.8, 0.7, 0.0), (1.4, 0.8, 180.0),
+                 (1.8, 0.3, 135.0), (2.2, 0.3, 180.0), (2.2, 0.7, 135.0), (1.7, 1.5, 180.0), (1.4, 1.6, 225.0),
+                 (1.0, 1.6, 315.0)]
+
+    def setup_tour_only(self):
+        self.tour_only, self.tour_again = True, True
+        self.tour = [(x, y, math.radians(d)) for x, y, d in self.TOUR_ONLY]
+        self.kp_["look_s"] = 0.0
+        self.cfg["mission"]["fist_travel"] = True    # 손이 있으면 주먹으로 다님
+        self.hand_pose(0)
+        self.order = ["_tour"]                    # 없는 카드 -> 끝까지 다 돎
+        self.state, self.sub = "TOUR", None
+        self.say(f"지도 따라 미로만 한 바퀴 (--tour-only): 지나갈 자리 {len(self.tour)}개")
+
     def known_go(self, goal, now, why=""):
         """goal 로 가는 길 계산 + 따라가기 시작"""
         pose = self.pose_fn()
@@ -1457,6 +1495,9 @@ class Mission:
                 self.known_go((self.home[0], self.home[1], self.home_th), now, "출발점")
             r = self.known_follow(now)
             if r in ("done", "fail"):
+                if getattr(self, "tour_only", False):        # 12/04: 한 바퀴만 돌기 -> 여기서 끝
+                    self.car.stop()
+                    return self.go("DONE", "한 바퀴 돌고 출발점 도착" if r == "done" else "출발점 길 실패")
                 return self.go(getattr(self, "after_home", "ANNOUNCE"), "출발점 도착" if r == "done" else "출발점 길 실패 -> 그냥 진행")
             return
         if st == "GOTO_CARD":
@@ -2011,6 +2052,8 @@ def cmd_run(cfg, a):
                 m.sloc = known.SimLoc(m.kmaze, (world.x, world.y, world.th))
                 m.pose_fn = lambda: m.sloc.pose
             m.state = "TOUR"
+            if getattr(a, "tour_only", False):
+                m.setup_tour_only()
         if getattr(a, "vwalls", ""):                     # 시뮬은 정답 좌표(미로 좌표)를 씀 -> 출발점 = start
             from vwalls import VirtualWalls
             d_ = json.load(open(a.vwalls, encoding="utf-8"))
@@ -2089,6 +2132,7 @@ def cmd_run_station(cfg, a):
         elif a.stage == "keys":                    # 12/03 전체: 순서 -> 지도/카드 -> 카드마다 판 밀어 키 -> 탈출구 -> 문 열림 -> 탈출
             cfg["mission"]["card_touch"] = True
             cfg["mission"]["key_confirm"] = True
+            cfg["mission"]["fist_travel"] = cfg["mission"].get("fist_travel", True)   # 12/04: 주먹으로 다니다 검지로 밀기
             m.speak("동물 키 탈출 시연을 시작합니다")
         elif a.stage in ("calib", "find"):
             m.order = ["_"]                          # 순서 안 받음
@@ -2160,6 +2204,15 @@ def cmd_run_station(cfg, a):
     signal.signal(signal.SIGTERM, _bail)
     if a.virtual_press:
         cfg["mission"]["press_mode"] = "virtual"
+    if getattr(a, "tour_only", False):            # 12/04: 지도 따라 한 바퀴만 (카드/순서/손 없이) -> 출발점 오면 끝
+        if getattr(m, "kn", None) is None:
+            sys.exit("--tour-only 는 --known 과 같이 쓰세요")
+        m.setup_tour_only()
+        if getattr(m, "start_fit_bad", False):    # 12/04: 출발 자리가 지도와 안 맞음 -> 모르는 채로 움직이지 않음
+            m.speak("출발 위치가 지도와 맞지 않습니다, 로봇을 다시 놓아 주세요")
+            car.stop()
+            lidar.close()
+            sys.exit("출발 위치가 지도와 안 맞음 (왼쪽 맨 위 칸, 아래쪽 보게, 왼쪽 벽 30cm, 위 벽 20cm) -> 다시 놓고 실행")
     try:
         res = m.run()
     except KeyboardInterrupt:
@@ -2332,6 +2385,7 @@ def main():
     ap.add_argument("--speed-scale", type=float, default=1.0, help="11/29: 주행 속도 배율 (벽 따라가기, 길찾기, 다가가기)")
     ap.add_argument("--stage", default="", help="calib(1단계 보정) / find(3단계 카드+탈출 위치 기억) / visit(4단계 말한 동물 찾아가기) / exit(5단계 탈출)"
                     " / gesture(전체: 손가락 비밀번호) / keys(전체: 카드마다 키 누르기 -> 문)")
+    ap.add_argument("--tour-only", action="store_true", help="12/04: --station --known 과 같이. 지도 따라 한 바퀴만 돌고 출발점에서 끝 (카드/순서/손 없이)")
     ap.add_argument("--approach-test", default="", help="카드 앞에 서기만 시험: dog/rabbit/elephant... 또는 marker (2번 마커)")
     ap.add_argument("--card-press", action="store_true", help="11/27: 카드마다 벽에 붙은 키를 순서대로 누르기 (출발점 복귀 -> 순서 말하기 -> 카드로)")
     a = ap.parse_args()
