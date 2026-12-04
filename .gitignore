@@ -25,3 +25,10 @@ build/
 .DS_Store
 Thumbs.db
 .env
+
+# 12/04 handoff/maze_robot: 받는 모델/목소리/기록은 각자 만듦 (0_setup.bat, 4_make_voice.bat)
+handoff/maze_robot/pc/models/
+handoff/maze_robot/pc/logs/
+handoff/maze_robot/pi/logs/
+handoff/maze_robot/from_pi/
+handoff/maze_robot/voice_samples/

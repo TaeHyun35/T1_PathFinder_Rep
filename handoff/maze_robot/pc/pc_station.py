@@ -34,7 +34,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CLASSES = ["dog", "panda", "turtle", "rabbit", "giraffe", "elephant", "num1", "num2", "num3", "num4"]
 KO2EN = [("강아지", "dog"), ("멍멍이", "dog"), ("개", "dog"), ("판다", "panda"), ("거북이", "turtle"), ("거북", "turtle"),
          ("토끼", "rabbit"), ("기린", "giraffe"), ("코끼리", "elephant")]
-FKEYS = {59: "1", 60: "2", 61: "3", 62: "4"}         # msvcrt: F1~F4 는 0 또는 224 다음에 이 값
+FKEYS = {59: "1", 60: "2", 61: "3", 62: "4"}
+# 12/04: 피코 대신 키보드로 동물 키 눌림 넣기 (g 기린, t 거북이, p 판다, b 토끼(bunny), d 강아지, e 코끼리)
+LETTER_KEYS = {"g": "giraffe", "t": "turtle", "p": "panda", "b": "rabbit", "d": "dog", "e": "elephant"}         # msvcrt: F1~F4 는 0 또는 224 다음에 이 값
 
 
 def parse_order(text):
@@ -68,15 +70,41 @@ def qwen_asr(audio):
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         local = "Qwen/Qwen3-ASR-0.6B"
     gpu = torch.cuda.is_available()
-    m = Qwen3ASRModel.from_pretrained(local, dtype=torch.bfloat16 if gpu else torch.float32, device_map="cuda:0" if gpu else "cpu")
-    return m.transcribe((audio, 16000), context=HINT, language="Korean")[0].text
+    if _ASR.get("qwen") is None:                 # 12/04: 한 번만 불러옴 (CPU 에서 오래 걸림)
+        _ASR["qwen"] = Qwen3ASRModel.from_pretrained(local, dtype=torch.bfloat16 if gpu else torch.float32, device_map="cuda:0" if gpu else "cpu")
+    return _ASR["qwen"].transcribe((audio, 16000), context=HINT, language="Korean")[0].text
+
+
+_ASR = {}
+
+
+def is_hint_echo(text):
+    """12/04: 조용할 때 모델이 힌트 문장을 그대로 내놓음 -> 못 들은 것으로"""
+    n = lambda t: re.sub(r"[\s,.!?]", "", t)
+    return bool(text) and n(text) == n(HINT)
 
 
 def listen(secs=6.0, asr="qwen"):
+    import numpy as np
     import sounddevice as sd
-    print(f"\n[음성] {secs:.0f}초 동안 말해 주세요 (예: 기린, 강아지, 코끼리 순서로 찾아 줘)", flush=True)
+    if asr == "qwen" and _ASR.get("qwen") is None:          # 12/04: 모델을 먼저 불러온 뒤 "말해 주세요"
+        print("[음성] 음성 모델 불러오는 중... (처음 한 번, 30초쯤)", flush=True)
+        try:
+            qwen_asr(np.zeros(8000, np.float32))
+        except Exception as e:
+            print(f"[음성] Qwen3-ASR 불러오기 실패 ({type(e).__name__}) -> Whisper 로", flush=True)
+            asr = "whisper"
+    for k in (3, 2, 1):
+        print(f"[음성] {k}...", flush=True)
+        time.sleep(0.7)
+    print(f"\n========== 지금 말하세요 ({secs:.0f}초) ==========\n  예: 기린, 판다, 거북이, 토끼 순서로 찾아 줘", flush=True)
     a = sd.rec(int(secs * 16000), samplerate=16000, channels=1, dtype="float32")
     sd.wait()
+    lvl = float(np.sqrt(np.mean(a[:, 0] ** 2)))
+    print(f"[음성] 녹음 끝 (소리 크기 {lvl:.4f}). 알아듣는 중...", flush=True)
+    if lvl < 0.002:
+        print("[음성] 소리가 거의 안 들림 (마이크 확인)", flush=True)
+        return ""
     if asr == "qwen":
         try:
             t0 = time.time()
@@ -102,11 +130,12 @@ class Speaker(threading.Thread):
     def run(self):
         while True:
             text = self.q.get()
-            safe = text.replace("'", "''")
-            ps = ("Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                  "try { $s.SelectVoice('Microsoft Heami Desktop') } catch {}; $s.Rate = 0; "
-                  f"$s.Speak('{safe}'); $s.Dispose()")
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+            # 12/04: SunHi(밝게) 미리 만든 소리 -> 없으면 인터넷으로 만들기 -> 안 되면 Heami. 앞 0.8초 쉼 (블루투스 앞소리 잘림)
+            import voice
+            try:
+                voice.say(text)
+            except Exception as e:
+                print(f"말하기 실패: {e}")
 
 
 class Station:
@@ -245,7 +274,26 @@ class Station:
             self.kseq = []
 
     def run(self):
-        order = parse_order(listen(asr=self.a.asr) if self.a.voice else self.a.order)
+        if self.a.voice:                          # 12/04: 잘못 들은 순서가 로봇에 가지 않게 -> 사람이 확인 (Enter)
+            order = []
+            for _ in range(10):
+                text = listen(asr=self.a.asr)
+                if is_hint_echo(text):
+                    print("[음성] 아무 말도 못 들음 (힌트 문장만 나옴) -> 다시", flush=True)
+                    continue
+                order = parse_order(text)
+                if not order:
+                    print("[음성] 동물 이름을 못 알아들음 -> 다시", flush=True)
+                    continue
+                ko = {v: k for k, v in reversed(KO2EN)}
+                print(f"\n[순서] {', '.join(ko.get(x, x) for x in order)}  ({len(order)}마리)", flush=True)
+                print("  맞으면 Enter (로봇에 보냄) / 다시 말하려면 r", flush=True)
+                c = msvcrt.getwch()
+                if c in ("\r", "\n"):
+                    break
+                order = []
+        else:
+            order = parse_order(self.a.order)
         self.order = order
         if not order:
             print("동물 이름을 못 알아들음 -> --order 기린,강아지,코끼리 로 다시", flush=True)
@@ -264,6 +312,7 @@ class Station:
                 print("로봇 미션에 연결 중...", flush=True)
                 time.sleep(1.0)
         print("로봇에 순서 보냄. 이 창을 앞에 두세요 (키 입력 받기). q = 끝", flush=True)
+        print("피코 없이 시험: 로봇이 판을 밀면 그 동물 글자키 -> g 기린, t 거북이, p 판다, b 토끼, d 강아지, e 코끼리 / o 문 신호 / r 기록 지움", flush=True)
         while True:
             if msvcrt.kbhit():
                 c = msvcrt.getwch()
@@ -271,6 +320,8 @@ class Station:
                     k = ord(msvcrt.getwch())
                     if k in FKEYS:
                         self.key(FKEYS[k])
+                elif c.lower() in LETTER_KEYS:            # 12/04: 피코 없이 시험 - 로봇이 판을 밀 때 사람이 그 동물 글자키
+                    self.animal_key(LETTER_KEYS[c.lower()])
                 elif c in "1234":
                     self.key(c)
                 elif c.lower() == "r":
