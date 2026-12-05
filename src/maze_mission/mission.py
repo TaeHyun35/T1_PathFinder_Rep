@@ -186,6 +186,8 @@ class Mission:
 
     def go(self, state, why=""):
         self.say(f"{self.state} -> {state}  {why}")
+        self.log.write(t=round(self.t(), 2), ev="state", frm=self.state, to=state, why=why)     # 12/03: 성능 지표용
+        self._st_hist = getattr(self, "_st_hist", [(0.0, self.state)]) + [(self.t(), state)]
         self.state, self.sub, self.sub_t = state, None, self.clock.now()
 
     # ---------- 보기 ----------
@@ -195,6 +197,7 @@ class Mission:
             return
         self.last_detect = now
         res = self.vision.perceive()
+        self._last_res = res
         if res.get("err"):
             self.log.write(t=round(self.t(), 2), err=res["err"])
         for m in res.get("markers", []):
@@ -294,7 +297,7 @@ class Mission:
     def make_code(self):
         cfg, an = self.cfg["mission"], self.cfg["animals"]
         if cfg["code_rule"] == "spoken" and self.order:
-            return "".join(self.digits[x] for x in self.order)
+            return "".join(self.digits.get(x, "?") for x in self.order)        # 12/04: 못 찾은 카드는 ? (멈추지 않게)
         if cfg["code_rule"] == "sorted":
             return "".join(sorted(an[x]["digit"] for x in self.found))
         if cfg["code_rule"] == "fixed" and cfg["fixed_order"]:
@@ -307,6 +310,8 @@ class Mission:
         mc = cfg["mission"]
         kp = mc["keypad_marker"]
         done_animals = self.have_all()
+        if getattr(self, "kn", None) is not None and st in ("TOUR", "HOME", "GOTO_CARD", "GOTO_KP", "CENTER", "CLOSE"):
+            return self.known_tick(scan, now)
         if done_animals and not self.announced_all:
             self.announced_all = True
             if not mc.get("card_press"):
@@ -357,6 +362,8 @@ class Mission:
                     from frontier import Grid
                     self.grid = Grid()
                     return self.go("ANNOUNCE", f"4단계: 순서 받음 {self.order}")
+                if getattr(self, "kn", None) is not None:
+                    return self.go("TOUR", f"순서 받음 {self.order} -> 아는 미로 둘러보기")
                 self.go("SPIN" if self.pose_fn else "EXPLORE", f"순서 받음 {self.order}")
             return
 
@@ -515,8 +522,7 @@ class Mission:
                         if not getattr(self, "keytest", None):
                             self.code = self.make_code()
                         if getattr(self, "no_press", False):
-                            self.speak("비밀번호 입력 위치에 도착했습니다" if mc.get("card_press") else "키보드 앞에 섰습니다")
-                            return self.go("DONE", f"정렬 끝 (옆 {lat * 100:.1f}cm, 거리 {front:.3f}m) -> 누르지 않고 끝 (손가락 위치 확인)")
+                            return self.at_exit(f"정렬 끝 (옆 {lat * 100:.1f}cm, 거리 {front:.3f}m)")
                         return self.go("PRESS", f"정렬 끝 (옆 {lat * 100:.1f}cm, 거리 {front:.3f}m) -> 비밀번호 {self.code}")
                 else:
                     self.aligned_since = None
@@ -524,7 +530,84 @@ class Mission:
         elif st in ("HOME", "GOTO_CARD", "GOTO_KP"):
             return self.card_nav(scan, now)
 
+        elif st == "SHOW_CODE":                  # 11/29: 탈출구 카메라에 손가락으로 숫자 하나씩 (사이에 주먹)
+            self.car.stop()
+            hc = cfg["hand"]
+            if self.sub is None:
+                self.sub, self._sc_i, self._sc_t, self._sc_ph = "SHOW", 0, now, "fist"
+                self.code = self.code or self.make_code()
+                self.show_tries = getattr(self, "show_tries", 0) + 1
+                self.hand.digit(0)
+            if self.sub == "SHOW":
+                if self._sc_ph == "fist" and now - self._sc_t >= hc.get("fist_hold_s", 1.2):
+                    if self._sc_i >= len(self.code):
+                        self.showing = ""
+                        self.sub, self._sc_t = "WAIT", now
+                        self.say("숫자 다 보여 줌 -> 탈출구 확인 기다림")
+                        return
+                    d = int(self.code[self._sc_i])
+                    self.showing = str(d)
+                    self.hand.digit(d)
+                    self.say(f"손가락 {d}개 ({self._sc_i + 1}/{len(self.code)})")
+                    self._sc_ph, self._sc_t = "digit", now
+                elif self._sc_ph == "digit" and now - self._sc_t >= hc.get("digit_hold_s", 2.5):
+                    self.hand.digit(0)
+                    self.showing = "fist"
+                    self._sc_i += 1
+                    self._sc_ph, self._sc_t = "fist", now
+                return
+            if self.world is not None:               # 12/03 시뮬: 보여 준 숫자 = 비밀번호면 맞음
+                ds = "open" if getattr(self.world, "shown", "").endswith(self.code) else "wrong"
+            else:
+                ds = self.door.status()
+            if ds == "open":
+                if self.world is not None:
+                    self.world.door_open = True          # 시뮬: 맞으면 문이 열림
+                self.hand.open()
+                self.speak("정답입니다, 탈출합니다")
+                self.stage_exit = True
+                return self.go("BREAKOUT", "탈출구 카메라: 맞음")
+            if ds == "wrong" or now - self._sc_t > 12:
+                if self.show_tries < 2:
+                    self.speak("다시 보여 드리겠습니다")
+                    self.sub = None
+                    return
+                self.hand.open()
+                self.speak("비밀번호 확인에 실패했습니다")
+                return self.go("DONE", f"탈출구 확인 실패 ({ds})")
+            return
+
+        elif st == "WAIT_DOOR":                  # 12/03 키 방식: PC 가 피코 키 순서를 확인한 결과 기다림
+            self.car.stop()
+            if self.world is not None:               # 시뮬: 손끝이 닿은 카드 순서로 판정
+                got = [g[0] for g in getattr(self.world, "card_pushed", []) if g[1] < (0.001 if getattr(self.world, "layout", "") == "real" else 0.06)]
+                ds = "open" if got == self.order else "wrong"
+            else:
+                ds = self.door.status()
+            if ds == "open":
+                if self.world is not None:
+                    self.world.door_open = True          # 시뮬: 맞으면 문이 열림
+                self.speak("정답입니다, 문이 열리면 탈출합니다")
+                return self.go("BREAKOUT", "키 순서 맞음")
+            if ds == "wrong":
+                self.speak("누른 순서가 틀렸다고 합니다")
+                return self.go("DONE", "키 순서 틀림")
+            if now - self.sub_t > mc.get("door_wait_s", 20):
+                self.speak("확인 결과가 오지 않습니다")
+                return self.go("DONE", "키 결과 없음")
+            return
+
         elif st == "BREAKOUT":                   # 5단계: 탈출구로 밀고 나가기 (테이프 무시, 2.5초 직진)
+            if mc.get("door_check", True) and self.sub != "GO":   # 12/03: 문이 실제로 열려 앞이 빌 때까지 기다림 (라이다)
+                fr = scan.sector_min(0, 15)
+                if math.isfinite(fr) and fr < mc.get("door_open_m", 0.45) and now - self.sub_t < mc.get("door_wait_s", 20):
+                    self.car.stop()
+                    if self.sub is None:
+                        self.sub = "WAIT"
+                        self.say(f"앞이 막힘 ({fr:.2f}m) -> 문 열리기 기다림")
+                    return
+                self.sub, self.sub_t = "GO", now
+                self.say(f"앞이 열림 ({fr:.2f}m) -> 나가기")
             if now - self.sub_t < 2.5:
                 self.car.drive(0.15, 0, 0)
                 return
@@ -619,18 +702,42 @@ class Mission:
             push_to = mc.get("card_push_dist", 0.30)
             if self.sub is None and not mc.get("card_touch", False):
                 self.sub = "HOLD"                            # 11/27 밤 시연: 누르지 않고 카드 앞에 서서 말하기만
-                self.speak(f"{self.ko(self.card_target)} 앞에 도착했습니다")
+                dg = getattr(self, "digits", {}).get(self.card_target, "")
+                if mc.get("stage") == "gesture" and dg:       # 12/03 2안: 기억한 카드 확인 (숫자까지)
+                    self.speak(f"{self.ko(self.card_target)} 카드 확인, 숫자는 {dg}입니다")
+                else:
+                    self.speak(f"{self.ko(self.card_target)} 앞에 도착했습니다")
+            kc = mc.get("key_confirm") and self.link is not None    # 12/03: 피코 키 신호가 올 때까지 천천히 밀기
             if self.sub is None:
                 self.sub = "IN"
+                self.push_t0, self.key_hit = time.time(), None
                 self.speak(f"{self.ko(self.card_target)} 누릅니다")
+            if self.sub == "IN" and kc:
+                from link import key_since
+                k = key_since(self.link, self.push_t0)
+                lim = (math.isfinite(front) and front <= mc.get("card_push_min", 0.28)) or el > mc.get("card_push_secs", 6.0)
+                if k or lim:
+                    self.car.stop()
+                    self.key_hit = k
+                    self.say(f"키 신호: {k}" if k else f"키 신호 없음 (앞 벽 {front:.3f}m, {el:.1f}초) -> 그만 밀기")
+                    self.log.write(t=round(self.t(), 2), ev="push", target=self.card_target, key=k, i=self.press_i)
+                    if k and k != self.card_target:
+                        self.say(f"주의: {self.ko(self.card_target)} 대신 {k} 키가 눌림")
+                    self.sub, self.sub_t = "HOLD", now
+                    return
+                self.car.drive(mc.get("card_push_v", 0.04), 0, self._push_w())
+                return
             if self.sub == "IN":
                 if (math.isfinite(front) and front <= push_to) or el > 2.5:
                     self.car.stop()
                     self.sub, self.sub_t = "HOLD", now
                     if self.world is not None and hasattr(self.world, "card_at_finger"):
                         self.world.card_pushed = getattr(self.world, "card_pushed", []) + [self.world.card_at_finger()]
+                        cf_ = self.world.card_at_finger()
+                        self.log.write(t=round(self.t(), 2), ev="push", target=self.card_target, key=cf_[0] if cf_[1] < (0.001 if getattr(self.world, "layout", "") == "real" else 0.06) else None,
+                                       off_board=cf_[1], finger_d=cf_[-1], i=self.press_i)
                     return
-                self.car.drive(0.04, 0, 0)
+                self.car.drive(0.04, 0, self._push_w())
                 return
             if self.sub == "HOLD":
                 self.car.stop()
@@ -638,10 +745,19 @@ class Mission:
                     self.sub, self.sub_t = "OUT", now
                 return
             if self.sub == "OUT":
-                if el < 1.5:
+                back = el < 1.5
+                if getattr(self, "kn", None) is not None and getattr(self, "kpre", None):   # 12/03 밤: 아는 미로 = 보기 자리까지만 물러남 (뒤 벽 안 받게)
+                    x_, y_, _ = self.pose_fn()
+                    back = el < 4.0 and math.hypot(x_ - self.kpre[0], y_ - self.kpre[1]) > 0.02 and mc.get("card_touch", False)
+                if back:
                     self.car.drive(-0.10, 0, 0)
                     return
                 self.car.stop()
+                if kc and self.key_hit is None and getattr(self, "push_retry", 0) < mc.get("card_push_retry", 1):
+                    self.push_retry = getattr(self, "push_retry", 0) + 1
+                    self.speak("키가 안 눌렸습니다, 다시 누르겠습니다")
+                    return self.go("PUSH", f"{self.ko(self.card_target)} 다시 밀기 ({self.push_retry}번째)")
+                self.push_retry = 0
                 self.pressed_seq.append(self.card_target)
                 self.say(f"누른 순서 {[self.ko(x) for x in self.pressed_seq]}")
                 self.press_i += 1
@@ -783,7 +899,7 @@ class Mission:
     def relocalize(self, force=False):
         """11/27 23:45: 로봇은 늘 출발점 1.5m 안 -> 1초마다 지금 라이다를 '출발할 때 사진' 에 직접 맞춰 위치/방향을 바로잡음.
         (주행거리계는 도는 동안 조금씩 틀어져 테이프 네모/기억한 카드 위치가 같이 돌아가던 문제). 좌표는 출발 좌표 그대로."""
-        if self.world is not None or getattr(self, "vw", None) is None or getattr(self, "scan_first", None) is None:
+        if self.world is not None or (getattr(self, "vw", None) is None and not getattr(self, "known_real", False))                 or getattr(self, "scan_first", None) is None:
             return
         now = self.clock.now()
         if not force and (now - getattr(self, "_reloc_t", 0.0) < 0.7 or abs(self.car.cmd[2]) > 0.8):
@@ -799,7 +915,7 @@ class Mission:
             ref = self._ref_pts = to_xy(self.scan_first)
         cur_pts = to_xy(cur)
         best = None
-        guesses = list(range(0, 360, 15)) if force else (0.0, -10.0, 10.0, -20.0, 20.0, -35.0, 35.0)   # 시작: 한 바퀴 전체에서 찾기
+        guesses = list(range(0, 360, 15)) if force and not getattr(self, "known_real", False) else (0.0, -10.0, 10.0, -20.0, 20.0, -35.0, 35.0)   # 시작: 한 바퀴 전체에서 찾기
         for dth in guesses:
             gx = (g[0], g[1], g[2] + math.radians(dth))
             r_ = icp_xy(ref, cur_pts, gx)
@@ -1045,7 +1161,7 @@ class Mission:
                 self.car.stop()
                 self._ss = None
                 return nxt("SEARCH")
-            v = 0.06 if (math.isfinite(front) and front < stop_d + 0.15) else 0.14
+            v = 0.06 if (math.isfinite(front) and front < stop_d + 0.15) else mc.get("drive_v", 0.14)
             self.car.drive(v, 0, w)
             return
 
@@ -1097,12 +1213,337 @@ class Mission:
             self.car.stop()
             if kp_mode:
                 self.card_target = None
+                if mc.get("stage") == "gesture":
+                    self.speak("탈출구에 도착했습니다, 비밀번호를 손가락으로 보여 드리겠습니다")
+                    return self.go("SHOW_CODE", f"2번 마커 앞 (벽까지 {front:.2f}m) -> 손가락으로 비밀번호")
+                if mc.get("stage") == "keys":
+                    self.speak("탈출구에 도착했습니다, 문이 열리기를 기다립니다")
+                    return self.go("WAIT_DOOR", f"2번 마커 앞 (벽까지 {front:.2f}m) -> 키 결과(문) 기다림")
                 if mc.get("stage") == "exit":
                     self.speak("탈출구에 도착했습니다, 나가겠습니다")
                     return self.go("BREAKOUT", f"2번 마커 앞 (벽까지 {front:.2f}m) -> 밀고 나가기")
                 self.speak("비밀번호 입력 위치에 도착했습니다")
                 return self.go("DONE", f"2번 마커 앞 (벽까지 {front:.2f}m)")
             return self.go("PUSH", f"{self.ko(self.card_target)} 앞 (벽까지 {front:.2f}m)")
+
+    # ---------------------------------------------------------------- 12/03 밤: VLA 학습 데이터 녹화
+    REC_STATES = ("AIM_CARD", "APPROACH", "CARD_GO", "CENTER", "CLOSE", "PUSH")
+
+    def vla_record(self, scan):
+        """카드 앞에서 밀 때: 앞 카메라 사진 + 그 순간 명령/라이다/위치/목표/키 신호를 0.2초마다 저장 (~/maze_home/vla_data/)"""
+        if not getattr(self, "rec_dir", None) or self.state not in self.REC_STATES or not self.card_target or self.card_target == "__kp":
+            if getattr(self, "rec_ep", None) is not None and self.state not in self.REC_STATES:
+                self._rec_close()
+            return
+        now = self.clock.now()                                   # 시뮬 시계에서도 0.2초마다
+        key = (self.press_i, self.card_target, getattr(self, "push_retry", 0))
+        if getattr(self, "rec_key", None) != key:
+            self._rec_close()
+            self.rec_n = getattr(self, "rec_n", 0) + 1
+            self.rec_ep = os.path.join(self.rec_dir, f"ep{self.rec_n:03d}_{self.card_target}")
+            os.makedirs(self.rec_ep, exist_ok=True)
+            self.rec_key, self.rec_f, self.rec_i, self.rec_t0, self.rec_last = key, open(os.path.join(self.rec_ep, "steps.jsonl"), "w", encoding="utf-8"), 0, now, 0.0
+        if now - self.rec_last < 0.2:
+            return
+        cam = getattr(self.vision, "cam", None)
+        f = cam.read() if cam is not None else None
+        if f is None:
+            return
+        import cv2
+        self.rec_last = now
+        name = f"{self.rec_i:04d}.jpg"
+        cv2.imwrite(os.path.join(self.rec_ep, name), cv2.resize(f, (320, 240)), [cv2.IMWRITE_JPEG_QUALITY, 85])
+        pose = self.pose_fn() if self.pose_fn else None
+        self.rec_f.write(json.dumps({"i": self.rec_i, "t": round(now - self.rec_t0, 3), "img": name, "state": self.state, "sub": self.sub,
+                                     "target": self.card_target, "text": f"{self.ko(self.card_target)} 눌러",
+                                     "cmd": [round(v, 4) for v in self.car.cmd],
+                                     "front": round(scan.ray(0, 6), 3) if scan is not None else None,
+                                     "pose": [round(v, 4) for v in pose] if pose else None,
+                                     "key": getattr(self, "key_hit", None)}, ensure_ascii=False) + chr(10))
+        self.rec_f.flush()
+        self.rec_i += 1
+
+    def _rec_close(self):
+        if getattr(self, "rec_ep", None) is None:
+            return
+        try:
+            self.rec_f.close()
+            json.dump({"target": self.rec_key[1], "key": getattr(self, "key_hit", None), "steps": self.rec_i,
+                       "ok": getattr(self, "key_hit", None) == self.rec_key[1]},
+                      open(os.path.join(self.rec_ep, "meta.json"), "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception as e:
+            self.say(f"녹화 닫기 실패: {e}")
+        self.rec_ep, self.rec_key = None, None
+
+    # ---------------------------------------------------------------- 12/03 밤: 아는 미로 (known.py)
+    def known_setup(self, maze=None, params=None):
+        import known
+        self.kn = known
+        self.kmaze = maze or known.load_maze()
+        self.kp_ = params or known.load_params()
+        self.kpl = known.Planner(self.kmaze, self.kp_)
+        tp = os.path.join(HERE, "known_tour.json")
+        tour = known.TOUR_CACHE.get(self._tour_key())
+        if tour is None and os.path.exists(tp):
+            d = json.load(open(tp, encoding="utf-8"))
+            if d.get("key") == self._tour_key():
+                tour = d["tour"]
+        if tour is None:
+            tour = known.make_tour(self.kmaze, self.kp_, self.kpl)
+            if not self.cfg.get("known_nocache"):
+                json.dump({"key": self._tour_key(), "tour": tour}, open(tp, "w", encoding="utf-8"))
+        known.TOUR_CACHE[self._tour_key()] = tour
+        self.tour = [(q[0], q[1], math.radians(q[2])) for q in tour["poses"]]
+        st = self.kmaze["start"]
+        self.home = (st[0], st[1])
+        self.home_th = math.radians(st[2])
+        dp = known.door_pose(self.kmaze, self.kp_)
+        self.card_pos["__kp"] = (dp[0], dp[1])
+        self.kcard = {}                                  # 동물 -> [(벽 위 x, y, 본 자리 x, y)]
+
+    def _tour_key(self):
+        p = self.kp_
+        return json.dumps([self.kmaze["walls"], self.kmaze["start"], p["m_hand"], p["m_body"], p["cam_min"], p["cam_max"], p["inc_max"]])
+
+    def known_obs(self):
+        """카메라로 본 카드 -> 카메라에서 그 방향으로 지도 벽에 닿는 점 = 카드 자리 (거리 어림 필요 없음)"""
+        res = getattr(self, "_last_res", None)
+        if not res:
+            return
+        x, y, th = self.pose_fn()
+        g = self.kn.GEOM
+        cx, cy = x + math.cos(th) * g["cam_x"], y + math.sin(th) * g["cam_x"]
+        for a in res.get("animals", []):
+            if not (0.06 < a["cx"] < 0.94):          # 12/04: 화면 끝에 걸쳐 본 카드도 자리 기록 (못 찾은 카드 줄이기)
+                continue
+            b = (0.5 - a["cx"]) * math.radians(self.cfg["camera"]["fov_deg"])
+            hit = self.kn.ray_wall(self.kmaze, cx, cy, th + b, door=True)
+            if hit is None or hit[2] > 1.8:
+                continue
+            self.kcard.setdefault(a["label"], []).append((hit[0], hit[1], cx, cy))
+
+    def _push_w(self):
+        """12/04: 밀면서 앞으로 갈 때 몸이 한쪽으로 휘면 (바퀴 차이) 손끝이 판 밖으로 감 -> 아는 미로면 방향 유지"""
+        want = getattr(self, "kpre", None)
+        if getattr(self, "kn", None) is None or not want or not self.pose_fn:
+            return 0.0
+        e = math.atan2(math.sin(want[2] - self.pose_fn()[2]), math.cos(want[2] - self.pose_fn()[2]))
+        return max(-0.3, min(0.3, 2.0 * e))
+
+    def known_card(self, lab):
+        ob = self.kcard.get(lab, [])[-25:]
+        if not ob:
+            return None
+        # 12/04: 본 것마다 벽면에 붙여서, 가장 많이 나온 벽면 하나만 씀 (두 벽 사이 가운데로 잘못 잡던 문제)
+        grp = {}
+        for o in ob:
+            q = self.kn.snap_card(self.kmaze, o[0], o[1], o[2], o[3])
+            key = (round(q[2]), round(q[3]), round(q[0] if abs(q[2]) > 0.5 else q[1], 2))   # 벽면 = 방향 + 벽 줄
+            grp.setdefault(key, []).append((q, o))
+        # 다른 동물로 더 많이 보인 자리면 잘못 본 것 (카드 이름 헷갈림) -> 그 자리 점수 깎기
+        def score(g):
+            gx, gy = sorted(e[0][0] for e in g)[len(g) // 2], sorted(e[0][1] for e in g)[len(g) // 2]
+            other = 0
+            for lab2, ob2 in self.kcard.items():
+                if lab2 == lab:
+                    continue
+                other = max(other, sum(1 for o in ob2[-25:] if math.hypot(o[0] - gx, o[1] - gy) < 0.10))
+            return len(g) - other
+        best = max(grp.values(), key=lambda g: (score(g), len(g)))
+        xs, ys = sorted(g[1][0] for g in best), sorted(g[1][1] for g in best)
+        fx, fy = sorted(g[1][2] for g in best), sorted(g[1][3] for g in best)
+        m = len(best) // 2
+        return self.kn.snap_card(self.kmaze, xs[m], ys[m], fx[m], fy[m])
+
+    def known_go(self, goal, now, why=""):
+        """goal 로 가는 길 계산 + 따라가기 시작"""
+        pose = self.pose_fn()
+        path = None
+        for relax in (1.0, 0.5, 0.0):
+            path = self.kpl.plan(pose, goal, relax)
+            if path is not None:
+                if relax < 1.0:
+                    self.say(f"여유를 줄여서 길 찾음 (relax {relax})")
+                break
+        if path is None:
+            self.say(f"길 못 찾음 {pose} -> {goal}")
+            self.kfol = None
+            return False
+        self.kfol = self.kn.Follower(path, self.kp_)
+        self.kgoal = goal
+        self.say(f"{why} 길: ({goal[0]:.2f}, {goal[1]:.2f}, {math.degrees(goal[2]):.0f}도) 약 {self.kn.path_time(path, self.kp_):.0f}초")
+        return True
+
+    def known_follow(self, now):
+        """따라가기 한 걸음 -> 'go' / 'done' / 'fail'"""
+        if self.kfol is None:
+            return "fail"
+        pose = self.pose_fn()
+        vx, vy, w, stt = self.kfol.step(pose, now)
+        if stt in ("off", "stuck"):
+            self.car.stop()
+            self.kreplan = getattr(self, "kreplan", 0) + 1
+            if self.kreplan > 6:
+                return "fail"
+            self.say(f"길에서 벗어남({stt}) -> 다시 계산 ({self.kreplan}번째)")
+            if stt == "stuck":                               # 12/04: 걸림 -> 몸 여유를 2 cm 늘린 지도로 다시 (같은 모서리에 또 안 걸리게)
+                import copy as _c
+                if not getattr(self, "kpl_wide", None):
+                    p2 = _c.copy(self.kp_)
+                    p2["m_body"] += 0.02
+                    p2["m_hand"] += 0.01
+                    self.kpl_wide = self.kn.Planner(self.kmaze, p2)
+                pl0, self.kpl = self.kpl, self.kpl_wide
+                ok_ = self.known_go(self.kgoal, now, "다시(여유 크게)")
+                self.kpl = pl0
+                return "go" if ok_ else "fail"
+            return "go" if self.known_go(self.kgoal, now, "다시") else "fail"
+        if stt == "done":
+            self.car.stop()
+            self.kreplan = 0
+            return "done"
+        self.car.drive(vx, vy, w)
+        return "go"
+
+    def known_tick(self, scan, now):
+        st, mc = self.state, self.cfg["mission"]
+        if st in ("TOUR", "GOTO_CARD", "CENTER"):
+            self._last_res = None
+            self.perceive()
+            self.known_obs()
+        if st == "TOUR":
+            if self.sub is None:
+                self.sub, self.tour_i = "NAV", 0
+                self.known_go(self.tour[0], now, "둘러보기 1")
+            need = [k for k in self.order if k not in self.found or self.known_card(k) is None]
+            if not need:
+                self.car.stop()
+                self.code = self.make_code() if mc.get("stage") == "gesture" else self.code
+                self.speak("카드를 모두 찾았습니다, 출발점으로 돌아갑니다")
+                self.after_home = "ANNOUNCE"
+                return self.go("HOME", "찾을 카드 다 봄 -> 출발점으로")
+            if self.sub == "NAV":
+                r = self.known_follow(now)
+                if r == "done":
+                    self.sub, self.look_t = "LOOK", now
+                elif r == "fail":
+                    self.sub, self.look_t = "LOOK", now - 99
+            if self.sub == "LOOK":
+                self.car.stop()
+                # 12/04: 서서 볼 때, 아직 확정 안 된 카드가 화면에 없으면 오래 서 있을 필요 없음 (0.7초 보고 다음 자리)
+                res_ = getattr(self, "_last_res", None) or {}
+                if any(a_["label"] not in self.found for a_ in res_.get("animals", [])):
+                    self.look_busy = now
+                quiet = now - max(self.look_t, getattr(self, "look_busy", 0.0)) >= 0.7
+                if now - self.look_t >= self.kp_["look_s"] or (quiet and now - self.look_t >= 0.7):
+                    self.tour_i += 1
+                    if self.tour_i >= len(self.tour) and not getattr(self, "tour_again", False):
+                        self.tour_again, self.tour_i = True, 0           # 12/04: 못 찾은 카드가 있으면 한 번 더 (더 오래 봄)
+                        self.kp_["look_s"] = self.kp_["look_s"] * 1.5
+                        self.speak(f"{', '.join(self.ko(x) for x in need)}{self.josa(self.ko(need[-1]), '을', '를')} 못 찾았습니다, 한 번 더 둘러봅니다")
+                        self.sub = "NAV"
+                        self.known_go(self.tour[0], now, "다시 둘러보기 1")
+                        return
+                    if self.tour_i >= len(self.tour):
+                        self.speak("미로를 다 둘러봤습니다, 출발점으로 돌아갑니다")
+                        self.after_home = "ANNOUNCE"
+                        return self.go("HOME", f"둘러보기 끝, 못 찾은 카드 {need}")
+                    self.sub = "NAV"
+                    self.known_go(self.tour[self.tour_i], now, f"둘러보기 {self.tour_i + 1}")
+            return
+        if st == "HOME":
+            if self.sub is None:
+                self.sub = "NAV"
+                self.known_go((self.home[0], self.home[1], self.home_th), now, "출발점")
+            r = self.known_follow(now)
+            if r in ("done", "fail"):
+                return self.go(getattr(self, "after_home", "ANNOUNCE"), "출발점 도착" if r == "done" else "출발점 길 실패 -> 그냥 진행")
+            return
+        if st == "GOTO_CARD":
+            if self.sub is None:
+                lab = self.order[self.press_i]
+                q = self.known_card(lab)
+                if q is None:
+                    self.speak(f"{self.ko(lab)}{self.josa(self.ko(lab), '은', '는')} 위치를 모릅니다, 건너뜁니다")
+                    self.press_i += 1
+                    if self.press_i >= len(self.order):
+                        self.card_target, self.no_press = "__kp", True
+                        return self.go("GOTO_KP", "카드 끝 -> 문으로")
+                    return
+                self.card_target = lab
+                self.kpre, self.kpush = self.kn.card_poses(self.kmaze, self.kpl, q, self.kp_)
+                # 12/04: 구석 카드라 판 가운데에서 옆으로 비켜 누르는 경우 (> 2 cm) -> 카메라 가운데 맞추기 안 함 (지도 자리로)
+                self.kshift = abs(-(self.kpre[0] - q[0]) * q[3] + (self.kpre[1] - q[1]) * q[2]) if self.kpre else 0.0
+                if self.kpre is None:
+                    self.kpre = self.kpush = None
+                    self.say(f"{self.ko(lab)} 앞에 설 자리가 없음 -> 건너뜀")
+                    self.press_i += 1
+                    return self.go("GOTO_CARD" if self.press_i < len(self.order) else "GOTO_KP", "건너뜀")
+                self.speak(f"{self.ko(lab)} 카드로 갑니다")
+                self.sub = "NAV"
+                self.known_go(self.kpre, now, f"{self.ko(lab)} 보기 자리")
+            r = self.known_follow(now)
+            if r == "done":
+                return self.go("CENTER", "카드 앞 도착")
+            if r == "fail":
+                return self.go("CENTER", "길 실패 -> 여기서 맞추기")
+            return
+        if st == "CENTER":                       # 카메라로 카드 가운데 맞추기 (옆으로만, 돌지 않음)
+            el = now - self.sub_t
+            res = getattr(self, "_last_res", None) or {}
+            hit = [a for a in res.get("animals", []) if a["label"] == self.card_target]
+            x, y, th = self.pose_fn()
+            want = self.kpre[2]
+            w = max(-0.5, min(0.5, 2.0 * math.atan2(math.sin(want - th), math.cos(want - th))))
+            if hit and self.kp_["strafe"] and el < 3.0 and getattr(self, "kshift", 0.0) < 0.02:
+                a = hit[0]
+                d = max(0.1, (a.get("d") or 0.3))
+                lat = (0.5 - a["cx"]) * 2 * d * math.tan(math.radians(self.cfg["camera"]["fov_deg"] / 2))
+                # 12/04: 지도에서 정한 누르기 줄에서 3 cm 넘게, 또는 벽 여유가 없는 쪽으로는 옆걸음 안 함 (구석 카드에서 벽에 붙던 문제)
+                c_, s_ = math.cos(want), math.sin(want)
+                off = -(x - self.kpush[0]) * s_ + (y - self.kpush[1]) * c_           # 누르기 줄에서 왼쪽(+) 거리
+                nxt_off = off + math.copysign(0.01, lat)
+                lx, ly = x - s_ * math.copysign(0.02, lat), y + c_ * math.copysign(0.02, lat)
+                safe = (abs(nxt_off) <= 0.03 or abs(nxt_off) < abs(off)) and self.kpl.clear(lx, ly, th) >= 0
+                if abs(lat) > 0.012 and safe:
+                    self.car.drive(0, max(-0.05, min(0.05, 1.5 * lat)), w)
+                    return
+            self.car.stop()
+            if el < 0.3:
+                return
+            if mc.get("card_touch"):
+                # 맞춘 옆 위치 그대로, 누르기 자리까지 곧게 다가감
+                x, y, th = self.pose_fn()
+                c_, s_ = math.cos(want), math.sin(want)
+                ahead = (self.kpush[0] - x) * c_ + (self.kpush[1] - y) * s_
+                goal = (x + c_ * ahead, y + s_ * ahead, want)
+                # 12/04: 보기 자리에 옆으로 어긋나 섰으면 (3 cm 넘게) 누르기 자리로 바로 (가는 길이 벽 여유 안이면)
+                off = -(x - self.kpush[0]) * s_ + (y - self.kpush[1]) * c_
+                if getattr(self, "kshift", 0.0) >= 0.02 or (abs(off) > 0.03 and not hit):
+                    n_ = 10
+                    if all(self.kpl.clear(x + (self.kpush[0] - x) * k / n_, y + (self.kpush[1] - y) * k / n_, want, raw=True) >= 0
+                           for k in range(n_ + 1)):
+                        goal = (self.kpush[0], self.kpush[1], want)
+                self.kfol = self.kn.Follower([(x, y, want), goal], self.kp_)
+                self.kgoal = goal
+                return self.go("CLOSE", f"가운데 맞춤 -> {ahead * 100:.0f}cm 다가가기")
+            return self.go("PUSH", f"{self.ko(self.card_target)} 앞")
+        if st == "CLOSE":
+            r = self.known_follow(now)
+            if r != "go" or now - self.sub_t > 6:
+                self.car.stop()
+                return self.go("PUSH", f"{self.ko(self.card_target)} 누르기 자리")
+            return
+        if st == "GOTO_KP":
+            if self.sub is None:
+                self.sub = "NAV"
+                self.speak("탈출구로 갑니다")
+                self.known_go(self.kn.door_pose(self.kmaze, self.kp_), now, "문 앞")
+            r = self.known_follow(now)
+            if r in ("done", "fail"):
+                self.card_target = None
+                return self.at_exit("문 앞 도착" if r == "done" else "문 길 실패 -> 여기서")
+            return
 
     def card_nav(self, scan, now):
         """HOME: 출발점으로 / GOTO_CARD: 지도에 적힌 카드 앞 65cm 자리로 (frontier.Nav 길찾기)"""
@@ -1113,7 +1554,7 @@ class Mission:
         if self.sub is None:
             self._ss = None
             from frontier import Nav
-            self.cnav = Nav(self.grid, self.cfg, max_r=mc.get("cover_r", 3.0), v=0.20)
+            self.cnav = Nav(self.grid, self.cfg, max_r=mc.get("cover_r", 3.0), v=mc.get("nav_v", 0.20))
             if st == "HOME":
                 goal = getattr(self, "home", (0.0, 0.0))
             else:
@@ -1335,7 +1776,7 @@ class Mission:
                 msg = f"정렬 끝 (벽까지 {f2:.3f}m, 목표 {pd:.3f}m, 벽 기울기 {t2:+.1f}도, 옆 보정 {self._lat0 * 100:+.1f}cm)"
                 if card:
                     return self.go("PUSH", msg + f" -> {self.ko(card)} 키 누르기")
-                if mc.get("fine_align", True) and self.world is None and getattr(self, "vw", None) is None:
+                if mc.get("fine_align", True) and self.world is None and getattr(self, "vw", None) is None                         and mc.get("stage") not in ("keys", "gesture", "exit"):
                     self.say(msg + " -> 모듈 3 으로 mm 맞추기")
                     self._fine_n = 0
                     self.sub, self.sub_t = "FINE", self.clock.now()
@@ -1343,8 +1784,7 @@ class Mission:
                 if not getattr(self, "keytest", None):
                     self.code = self.make_code()
                 if getattr(self, "no_press", False):
-                    self.speak("비밀번호 입력 위치에 도착했습니다" if mc.get("card_press") else "키보드 앞에 섰습니다")
-                    return self.go("DONE", msg + " -> 누르지 않고 끝 (손가락 위치 확인)")
+                    return self.at_exit(msg)
                 return self.go("PRESS", msg + f" -> 비밀번호 {self.code}")
             e = math.atan2(math.sin(th - self._final_th), math.cos(th - self._final_th))
             self.car.drive(0.06 if near else 0.20, 0, clamp(-2.5 * e, -0.5, 0.5))
@@ -1388,9 +1828,25 @@ class Mission:
         if not getattr(self, "keytest", None):
             self.code = self.make_code()
         if getattr(self, "no_press", False):
-            self.speak("비밀번호 입력 위치에 도착했습니다" if self.cfg["mission"].get("card_press") else "키보드 앞에 섰습니다")
-            return self.go("DONE", f"맞추기 끝 ({why}) -> 누르지 않고 끝 (손가락 위치 확인)")
+            return self.at_exit(f"맞추기 끝 ({why})")
         return self.go("PRESS", f"맞추기 끝 ({why}) -> 비밀번호 {self.code}")
+
+    def at_exit(self, msg):
+        """12/03: 탈출구(2번 마커) 앞에 섰을 때 - 시연 단계에 따라 다음으로 (벽 미로의 라이다 다가가기 끝)"""
+        mc = self.cfg["mission"]
+        self.card_target = None
+        stg = mc.get("stage")
+        if stg == "gesture":
+            self.speak("탈출구에 도착했습니다, 비밀번호를 손가락으로 보여 드리겠습니다")
+            return self.go("SHOW_CODE", msg + " -> 손가락으로 비밀번호")
+        if stg == "keys":
+            self.speak("탈출구에 도착했습니다, 문이 열리기를 기다립니다")
+            return self.go("WAIT_DOOR", msg + " -> 키 결과(문) 기다림")
+        if stg == "exit":
+            self.speak("탈출구에 도착했습니다, 나가겠습니다")
+            return self.go("BREAKOUT", msg + " -> 밀고 나가기")
+        self.speak("비밀번호 입력 위치에 도착했습니다" if mc.get("card_press") else "키보드 앞에 섰습니다")
+        return self.go("DONE", msg + " -> 누르지 않고 끝 (손가락 위치 확인)")
 
     def is_outside(self, scan, now):
         if self.world is not None:
@@ -1456,17 +1912,35 @@ class Mission:
                     self.say("PC 스테이션 다시 연결됨 -> 계속")
                     self._paused = False
                     self.sub_t = self.clock.now()
+                if getattr(self, "sloc", None) is not None:
+                    self.sloc.step(scan, self.car.cmd, self.clock.now())
                 self.tick(scan)
+                if getattr(self, "rec_dir", None):
+                    try:
+                        self.vla_record(scan)
+                    except Exception as e:
+                        self.say(f"VLA 녹화 오류 (멈추지 않음): {e}")
+                        self.rec_dir = None
                 if self.world is not None:
                     self.world.tag = self.state
                 rec = {"t": round(self.t(), 2), "st": self.state, "cmd": [round(v, 3) for v in self.car.cmd], "found": self.found}
                 if self.world is not None:
                     rec["pose"] = [round(self.world.x, 3), round(self.world.y, 3), round(math.degrees(self.world.th), 1)]
+                    rec["true_cl"] = round(getattr(self.world, "_hmin_try", 9.9), 4)
+                if getattr(self, "kn", None) is not None and self.pose_fn is not None:   # 12/03: 지도 기준 손/몸~벽 여유 (어림 위치로)
+                    ex, ey, eth = self.pose_fn()
+                    rec["est"] = [round(ex, 3), round(ey, 3), round(math.degrees(eth), 1)]
+                    rec["cl"] = round(self.kpl.clear(ex, ey, eth, raw=True), 4)
                 self.log.write(**rec)
                 self.clock.sleep(dt)
         finally:
             self.car.stop()
             self.hand.open()
+            self._rec_close()
+            self.log.write(t=round(self.t(), 2), ev="end", res=self.state, order=self.order, found=self.found,
+                           digits=self.digits, code=self.code, stage=self.cfg["mission"].get("stage", ""),
+                           known=getattr(self, "kn", None) is not None, sim=self.world is not None,
+                           fixes=getattr(getattr(self, "sloc", None), "fixes", getattr(self, "relocs", 0)))
         return self.state
 
 
@@ -1488,7 +1962,7 @@ def build_real(cfg, a, need_vision=True, need_hand=True):
 
 def build_sim(cfg, seed):
     import sim
-    world = sim.World(cfg, seed=seed)
+    world = sim.World(cfg, seed=seed, layout=cfg.get("sim_maze", "random"))
     an = cfg["animals"]
     placed = [c["label"] for c in world.cards]
     if cfg["mission"]["code_rule"] == "spoken":
@@ -1509,16 +1983,34 @@ def cmd_run(cfg, a):
     if a.virtual_press:
         cfg["mission"]["press_mode"] = "virtual"
     if a.sim:
+        if getattr(a, "stage", "") in ("keys", "gesture"):    # 12/03: 전체 흐름을 시뮬로
+            cfg["mission"]["stage"], cfg["mission"]["card_press"] = a.stage, True
+            cfg["mission"]["card_touch"] = a.stage == "keys"
+        if getattr(a, "order", ""):
+            cfg["mission"]["fixed_order"] = a.order.split(",")
         if cfg["mission"]["code_rule"] == "found_order":
             cfg["mission"]["code_rule"] = "sorted"       # 시뮬 정답과 맞추기 위해
         if cfg["mission"].get("card_press") and cfg["mission"].get("card_touch"):   # 시뮬 손끝은 몸 중심에서 19cm (실제 라이다~손끝 31.5cm)
             import sim as _s
-            tip = _s.ROBOT_R + _s.HAND_REACH
+            tip = _s.HAND_TIP
             cfg["mission"]["card_press_dist"], cfg["mission"]["card_push_dist"] = tip + 0.03, tip + 0.004
         world, lidar, car, vision, hand, door, clock = build_sim(cfg, a.seed)
         log = Log(f"sim_seed{a.seed}")
         m = Mission(cfg, lidar, car, vision, hand, door, clock, log, world)
         m.pose_fn = lambda: (world.x, world.y, world.th)
+        m.home = tuple(world.start)                      # 12/03: 시뮬 출발점 (실제는 주행거리계 0,0 = 출발점)
+        if getattr(a, "known", False):                   # 12/03 밤: 아는 미로로 다니기
+            import known
+            kp_ = known.load_params(getattr(a, "kparams", None) or None)
+            if getattr(a, "kp_over", None):
+                kp_.update(a.kp_over)
+            m.known_setup(params=kp_)
+            if getattr(a, "true_pose", False):
+                m.pose_fn = lambda: (world.x, world.y, world.th)
+            else:
+                m.sloc = known.SimLoc(m.kmaze, (world.x, world.y, world.th))
+                m.pose_fn = lambda: m.sloc.pose
+            m.state = "TOUR"
         if getattr(a, "vwalls", ""):                     # 시뮬은 정답 좌표(미로 좌표)를 씀 -> 출발점 = start
             from vwalls import VirtualWalls
             d_ = json.load(open(a.vwalls, encoding="utf-8"))
@@ -1532,12 +2024,14 @@ def cmd_run(cfg, a):
         sim.draw(world, png, f"seed {a.seed}: {res}, {m.t():.0f}초, 찾은 동물 {[cfg['animals'][x]['ko'] for x in m.found]}, 부딪힘 {world.bumps}")
         if cfg["mission"].get("card_press") and cfg["mission"].get("card_touch"):
             got = getattr(world, "card_pushed", [])
-            ok_ = [g[0] for g in got if g[1] < 0.06] == m.order
+            ok_ = [g[0] for g in got if g[1] < (0.001 if world.layout == "real" else 0.06)] == m.order
             print(f"카드 키: 말한 순서 {m.order} / 손끝이 닿은 카드 {got} -> {'맞음' if ok_ else '틀림'}")
             if res == "DONE" and not ok_:
                 res = "WRONG_KEYS"
-        print(f"결과 {res}  시간 {m.t():.0f}초  부딪힘 {world.bumps} {world.bump_tag}  그림 {png}")
-        return res, m.t(), world.bumps
+        cmd_run.last = (world, m)
+        print(f"결과 {res}  시간 {m.t():.0f}초  부딪힘 {world.bumps} {world.bump_tag}  손 닿음 {world.hand_hits} {world.hand_tag}"
+              f"  다닐 때 손~벽 최소 {world.hand_min * 100:.1f}cm  그림 {png}")
+        return res, m.t(), world.bumps, world.hand_hits, world.hand_min
     if a.station:
         return cmd_run_station(cfg, a)
     lidar, car, vision, hand = build_real(cfg, a)
@@ -1572,7 +2066,7 @@ def cmd_run_station(cfg, a):
     car = NoCar() if a.no_motor else RaspbotCar(dict(cfg["drive"], accel=0.5, accel_rot_deg=120))
     vision = RemoteVision(cfg["camera"], link)
     hand = NoHand() if (a.no_hand or cfg["mission"]["press_mode"] == "virtual") else open_hand(cfg["hand"])
-    log = Log("station")
+    log = Log("station_" + a.log_tag if getattr(a, "log_tag", "") else "station")   # 12/04: test / final 로 기록 나누기
     try:
         hand.open()                              # 손가락 펴기 (누를 준비)
     except Exception as e:
@@ -1590,7 +2084,13 @@ def cmd_run_station(cfg, a):
             cfg["mission"]["find_cards"] = [x for x in a.find_cards.split(",") if x]
         cfg["mission"]["card_press"] = True
         cfg["wall"]["no_strafe"] = True
-        if a.stage in ("calib", "find"):
+        if a.stage == "gesture":                   # 11/29 전체: 순서 -> 보정 -> 지도/카드 -> 탈출구 -> 손가락 비밀번호 -> 탈출
+            m.speak("손가락 비밀번호 탈출 시연을 시작합니다")
+        elif a.stage == "keys":                    # 12/03 전체: 순서 -> 지도/카드 -> 카드마다 판 밀어 키 -> 탈출구 -> 문 열림 -> 탈출
+            cfg["mission"]["card_touch"] = True
+            cfg["mission"]["key_confirm"] = True
+            m.speak("동물 키 탈출 시연을 시작합니다")
+        elif a.stage in ("calib", "find"):
             m.order = ["_"]                          # 순서 안 받음
             m.state, m.sub_t = "SPIN", m.clock.now()
             m.approach = True
@@ -1624,11 +2124,30 @@ def cmd_run_station(cfg, a):
     m.scan_first = lidar.latest()                    # 출발 자리 라이다 사진 (한 바퀴 보기 뒤 방향 다시 맞추기)
     m.pose_fn = lambda: m.odo.pose
     m.car = TurnFlip(car, m.pose_fn, m.clock, m.say)      # 제자리 회전 최소 45도/초
+    if getattr(a, "known", False):                        # 12/03 밤: 아는 미로 (maze_real.json). 출발 자리 = 지도의 start
+        import known
+        import numpy as np
+        from heading import compose
+        m.known_setup(params=known.load_params(a.kparams or None))
+        s0 = m.kmaze["start"]
+        S0 = (s0[0], s0[1], math.radians(s0[2]))
+        m.pose_fn = lambda: compose(S0, m.odo.pose)       # 주행거리계(출발=0,0,0) -> 미로 좌표
+        P = known.map_points(m.kmaze, 0.03, door=True) - np.array(S0[:2])
+        c0, s0_ = math.cos(-S0[2]), math.sin(-S0[2])
+        m._ref_pts = np.stack([P[:, 0] * c0 - P[:, 1] * s0_, P[:, 0] * s0_ + P[:, 1] * c0], 1)   # 지도 벽 점 (주행거리계 좌표)
+        m.known_real = True
+        cfg["wall"]["no_strafe"] = not m.kp_["strafe"]
+        m.relocalize(force=True)
+        m.say(f"아는 미로 모드: 둘러보기 자리 {len(m.tour)}개, 설정 {'옆으로 가기 씀' if m.kp_['strafe'] else '옆으로 안 감'}")
     if getattr(m, "_stage_load", False):                  # 4, 5단계: 3단계 기억 불러와서 '지금 어디' 맞추기
         m.load_state()
         m.relocalize(force=True)
         from frontier import Grid
         m.grid = Grid()
+    if not getattr(a, "no_record", False):              # 12/03 밤: VLA 학습 데이터 (카드 앞 밀기 장면) 녹화 - 기본 켬
+        m.rec_dir = os.path.join(os.path.expanduser("~/maze_home/vla_data"), time.strftime("%Y%m%d_%H%M%S"))
+        os.makedirs(m.rec_dir, exist_ok=True)
+        m.say(f"VLA 녹화: {m.rec_dir}")
     m.scanlog = open(log.path.replace("station_", "station_scans_"), "w", encoding="utf-8")
     if getattr(m, "vw", None) is not None:                # 테이프 네모: 지도 그림에 겹쳐 그리게 기록
         m.vw_json = json.load(open(a.vwalls, encoding="utf-8"))
@@ -1662,7 +2181,8 @@ def cmd_simbatch(cfg, a):
         a.seed = seed
         rows.append((seed,) + tuple(cmd_run(c, a)))
     ok = [r for r in rows if r[1] == "DONE"]
-    print(f"\n성공 {len(ok)}/{len(rows)}  평균 시간 {sum(r[2] for r in ok) / max(1, len(ok)):.0f}초  평균 부딪힘 {sum(r[3] for r in rows) / len(rows):.1f}")
+    print(f"\n성공 {len(ok)}/{len(rows)}  평균 시간 {sum(r[2] for r in ok) / max(1, len(ok)):.0f}초  평균 부딪힘 {sum(r[3] for r in rows) / len(rows):.1f}"
+          f"  손 닿음 0번인 판 {sum(1 for r in rows if r[4] == 0)}/{len(rows)}")
     for r in rows:
         if r[1] != "DONE":
             print("  실패:", r)
@@ -1804,15 +2324,28 @@ def main():
     ap.add_argument("--no-press", action="store_true", help="키보드 앞에 서기만 하고 누르지 않음")
     ap.add_argument("--vwalls", default="", help="테이프 미로 가상 벽 파일 (vwalls.json)")
     ap.add_argument("--find-cards", default="", help="3단계: 놓아 둔 카드 (정답 목록) dog,rabbit,... 다 찾으면 끝")
-    ap.add_argument("--stage", default="", help="calib(1단계 보정) / find(3단계 카드+탈출 위치 기억) / visit(4단계 말한 동물 찾아가기) / exit(5단계 탈출)")
+    ap.add_argument("--known", action="store_true", help="12/03 밤: 아는 미로(maze_real.json)로 다니기 (벽 훑기 대신)")
+    ap.add_argument("--log-tag", default="", help="기록 파일 이름 앞 꼬리표 (test = 1안/2안 정하기, final = 시나리오 전체)")
+    ap.add_argument("--no-record", action="store_true", help="VLA 녹화 끄기 (기본: 카드 앞 밀기 장면을 ~/maze_home/vla_data 에 저장)")
+    ap.add_argument("--kparams", default="", help="known_params.json 대신 쓸 설정 파일")
+    ap.add_argument("--maze", default="random", choices=["random", "real"], help="12/03 시뮬 미로: real = 우리 미로 2.4x1.8 m")
+    ap.add_argument("--speed-scale", type=float, default=1.0, help="11/29: 주행 속도 배율 (벽 따라가기, 길찾기, 다가가기)")
+    ap.add_argument("--stage", default="", help="calib(1단계 보정) / find(3단계 카드+탈출 위치 기억) / visit(4단계 말한 동물 찾아가기) / exit(5단계 탈출)"
+                    " / gesture(전체: 손가락 비밀번호) / keys(전체: 카드마다 키 누르기 -> 문)")
     ap.add_argument("--approach-test", default="", help="카드 앞에 서기만 시험: dog/rabbit/elephant... 또는 marker (2번 마커)")
     ap.add_argument("--card-press", action="store_true", help="11/27: 카드마다 벽에 붙은 키를 순서대로 누르기 (출발점 복귀 -> 순서 말하기 -> 카드로)")
     a = ap.parse_args()
     cfg = load_config(a.config)
+    cfg["sim_maze"] = "real" if a.known else a.maze
     if a.mode == "simbatch":
         a.sim = True
     if a.card_press:
         cfg["mission"]["card_press"] = True
+    if a.speed_scale != 1.0:                       # 11/29 멘토: 너무 느림 -> 배율로 올려 가며 시험
+        for k in ("v", "v_arc"):
+            cfg["wall"][k] = cfg["wall"][k] * a.speed_scale
+        cfg["mission"]["nav_v"] = 0.20 * a.speed_scale
+        cfg["mission"]["drive_v"] = 0.14 * a.speed_scale
     {"run": cmd_run, "simbatch": cmd_simbatch, "lidar": cmd_lidar, "calib-rot": cmd_calib_rot,
      "wall": cmd_wall, "see": cmd_see, "keys": cmd_keys}[a.mode](cfg, a)
 

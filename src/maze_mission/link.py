@@ -5,6 +5,7 @@ POST /dets        PC 가 찾은 카드 {"ts","w","h","dets":[[이름,확신도,x
 GET  /outbox      로봇 대사(가져가면 비움), 상태, 누를 비밀번호
 POST /order       찾을 동물 순서 {"order": ["giraffe", ...]}
 POST /result      키보드로 눌린 결과 {"ok": true/false, "typed": "122"}
+POST /key         12/03 동물 키(피코)가 눌림 {"animal": "dog"} -> 로봇이 "눌렸다" 확인하고 물러남
 """
 import json
 import math
@@ -39,6 +40,7 @@ class Link:
         self.frame, self.frame_t = None, 0.0
         self.dets, self.dets_rx = None, 0.0
         self.order, self.result = None, None
+        self.keys = []                           # 12/03: [(받은 시각, 동물)] 피코 키 눌림 (PC 가 전달)
         self.last_poll = time.time()             # PC 스테이션이 마지막으로 물어본 시각 (끊김 감지)
         self.polled = False
         self.obst, self.obst_rx = None, 0.0     # PC 가 카메라로 찾은 장애물 상자                      # 한 번이라도 연결됐나 (스테이션 없이 하는 시험은 끊김 검사 안 함)
@@ -64,6 +66,11 @@ class Link:
                 self.wfile.write(body)
 
             def do_GET(self):
+                if self.path.startswith("/state"):         # 11/29 탈출구 스테이션용 (대사를 안 가져감)
+                    m = link.mission
+                    o = {"state": m.state if m else "", "code": (m.code if m and m.state == "SHOW_CODE" else ""),
+                         "showing": getattr(m, "showing", "") if m else ""}
+                    return self._send(json.dumps(o, ensure_ascii=False).encode())
                 if self.path.startswith("/frame.jpg"):
                     with link.lock:
                         f, t = link.frame, link.frame_t
@@ -98,6 +105,9 @@ class Link:
                         link.order = d.get("order")
                     elif self.path.startswith("/result"):
                         link.result = d
+                    elif self.path.startswith("/key"):
+                        link.keys.append((time.time(), d.get("animal", "")))
+                        del link.keys[:-50]
                     elif self.path.startswith("/obst"):
                         link.obst, link.obst_rx = d, time.time()
                 self._send(b"{}")
@@ -139,6 +149,15 @@ class RemoteVision:
                 dist = fpx * DIGIT_H / max(1.0, nums[dg][3] - nums[dg][1]) if dg in nums else None
                 out["animals"].append({"label": c, "digit": dg, "conf": cf, "cx": (x1 + x2) / 2 / w, "w": (x2 - x1) / w, "d": dist})
         return out
+
+
+def key_since(link, t0):
+    """t0 (time.time) 뒤에 눌린 첫 동물 키, 없으면 None"""
+    with link.lock:
+        for t, a in link.keys:
+            if t >= t0:
+                return a
+    return None
 
 
 class KeyCheck:

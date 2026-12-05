@@ -80,6 +80,9 @@ DEFAULTS = {
         "key_finger": {"1": 2, "2": 3, "3": 4, "4": 5},   # 숫자 -> 손가락 (2검지 3중지 4약지 5새끼)
         "press_angle": {"2": 70, "3": 70, "4": 70, "5": 70},  # 이 각도까지 굽히면 키가 눌림 (mission.py keys --find 로 찾음)
         "hold_s": 0.35,
+        "curl": [130, 20, 20, 20, 20],  # 11/29 손가락 접기 각도 (엄지, 검지..새끼). 숫자 보여 주기용, hand_digits.py 로 맞춤
+        "digit_hold_s": 2.5,            # 숫자 하나 보여 주는 시간
+        "fist_hold_s": 1.2,             # 숫자 사이 주먹 (탈출구 카메라가 숫자를 나눠 읽게)
         "move_ms": 300,
     },
     "door": {"station_url": "http://192.168.0.10:8095"},
@@ -98,10 +101,11 @@ def deep_merge(base, over):
 
 def load_config(path=None):
     path = path or os.path.join(HERE, "config.json")
-    cfg = DEFAULTS
+    import copy
+    cfg = copy.deepcopy(DEFAULTS)                     # 12/04: 같은 프로그램에서 여러 판 돌릴 때 앞 판 설정이 남지 않게
     if os.path.exists(path):
-        cfg = deep_merge(DEFAULTS, json.load(open(path, encoding="utf-8")))
-    return cfg
+        cfg = deep_merge(cfg, json.load(open(path, encoding="utf-8")))
+    return copy.deepcopy(cfg)
 
 
 def save_config_patch(patch, path=None):

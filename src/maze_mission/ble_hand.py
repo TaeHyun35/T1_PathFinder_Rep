@@ -11,6 +11,8 @@ Quick test on the Pi (hand open between every press):
   ~/handenv/bin/python ble_hand.py press 2          # index finger once (press_angle from config)
   ~/handenv/bin/python ble_hand.py code 421          # F4 F2 F1 with key_finger from config
   ~/handenv/bin/python ble_hand.py sweep 2          # find the angle where the key clicks
+  ~/handenv/bin/python ble_hand.py digits 1234      # 11/29 손가락 숫자 1~4 보여 주기 (사이 주먹)
+  ~/handenv/bin/python ble_hand.py curl 2           # 11/29 검지 '접기' 각도 맞추기 (1 엄지 .. 5 새끼)
 """
 import asyncio
 import sys
@@ -109,6 +111,14 @@ class MicrobitBleHand:
         self.send(self.cfg["open"])
         sleep(self.cfg["move_ms"] / 1000 + 0.15)
 
+    def digit(self, n):
+        """11/29: 손가락 n 개 펴기 (1 검지, 2 +중지, 3 +약지, 4 +새끼), 0 = 주먹. 엄지는 접음.
+        펴기 = config open, 접기 = config curl (내일 hand_digits.py 로 각도 맞춤)"""
+        op = list(self.cfg["open"])
+        cu = list(self.cfg.get("curl", [130, 20, 20, 20, 20]))
+        pose = [cu[0]] + [op[i] if (i <= n) else cu[i] for i in range(1, 5)]
+        return self.send(pose)
+
     def close(self):
         try:
             self.open()
@@ -156,6 +166,33 @@ def main():
                     save_config_patch({"hand": {"press_angle": {str(f): target}}})
                     print(f"  {names[f]}: {ang}도에서 눌림 -> 누를 때 {target}도로 저장")
                     break
+        elif cmd == "digits":
+            # 11/29: 손가락 숫자 1~4 를 차례로 (사이에 주먹). 탈출구 카메라 시험용
+            seq = sys.argv[2] if len(sys.argv) > 2 else "1234"
+            for d in seq:
+                print(f"주먹 -> 숫자 {d}")
+                h.digit(0)
+                time.sleep(cfg.get("fist_hold_s", 1.2))
+                h.digit(int(d))
+                time.sleep(cfg.get("digit_hold_s", 2.5))
+            h.digit(0)
+            time.sleep(1.0)
+            h.open()
+        elif cmd == "curl":
+            # 11/29: 손가락 하나의 '접기' 각도 찾기. 각도를 입력하면 그 각도로 접어 보여 줌, Enter 면 저장
+            f = int(sys.argv[2])
+            cur = list(cfg.get("curl", [130, 20, 20, 20, 20]))
+            while True:
+                pose = list(cfg["open"])
+                pose[f - 1] = cur[f - 1]
+                h.send(pose)
+                t = input(f"  {names[f]} 접기 {cur[f - 1]}도. 다른 각도 입력 (끝: Enter): ").strip()
+                if not t:
+                    save_config_patch({"hand": {"curl": cur}})
+                    print(f"  저장: curl = {cur}")
+                    break
+                cur[f - 1] = int(t)
+            h.open()
         else:
             print(__doc__)
     finally:

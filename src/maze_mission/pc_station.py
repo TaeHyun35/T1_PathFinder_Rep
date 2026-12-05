@@ -5,6 +5,11 @@
   2) 로봇 카메라 사진을 받아 카드 찾기 (YOLO, 11/26 실제 추가 학습 모델) -> 결과를 로봇에 보냄 + 기록 (지도에 찍기용)
   3) 로봇이 남긴 대사를 꺼내 스피커로 말하기 (윈도우 한국어 목소리 Heami)
   4) 블루투스 키보드로 눌린 키(F1~F4 = 1~4, 숫자키도 됨)를 모아 정답과 비교 -> 결과를 로봇에 보냄
+  5) 12/03 동물 키 방식: 피코(pico_keys)의 키 눌림을 받아 로봇에 바로 알림(로봇이 '눌렸다' 확인하고 물러남),
+     말한 순서와 같게 다 눌리면 결과를 로봇에 보내고 문 열기 신호 (door_open.py)
+       --keys-serial COM4               피코를 이 PC 에 USB 로 꽂았을 때
+       --keys-url http://<피코IP>/keys  피코가 와이파이일 때
+       --door-serial COM5 / --door-url ...   문 열기 (없으면 화면에만 표시)
 
 실행 (.venv-ml):
   python maze_mission\\pc_station.py --voice                 마이크로 "기린, 강아지, 코끼리 순서로 찾아 줘"
@@ -49,14 +54,41 @@ def parse_order(text):
     return out
 
 
-def listen(secs=6.0):
+HINT = "강아지, 판다, 거북이, 토끼, 기린, 코끼리 순서로 찾아 줘."
+
+
+def qwen_asr(audio):
+    """12/04: Qwen3-ASR 0.6B (11/7 비교 시험에서 Whisper 보다 정확: 힌트를 주면 14문장 중 13).
+    전달용 폴더면 옆 models/qwen3-asr-0.6b 에서 (인터넷 없이). GPU 있으면 GPU, 없으면 CPU."""
+    import torch
+    from qwen_asr import Qwen3ASRModel
+    local = os.path.join(HERE, "models", "qwen3-asr-0.6b")
+    if not os.path.exists(local):
+        os.environ.setdefault("HF_HOME", "D:/aihand-ml/hf-cache")
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        local = "Qwen/Qwen3-ASR-0.6B"
+    gpu = torch.cuda.is_available()
+    m = Qwen3ASRModel.from_pretrained(local, dtype=torch.bfloat16 if gpu else torch.float32, device_map="cuda:0" if gpu else "cpu")
+    return m.transcribe((audio, 16000), context=HINT, language="Korean")[0].text
+
+
+def listen(secs=6.0, asr="qwen"):
     import sounddevice as sd
-    import whisper
     print(f"\n[음성] {secs:.0f}초 동안 말해 주세요 (예: 기린, 강아지, 코끼리 순서로 찾아 줘)", flush=True)
     a = sd.rec(int(secs * 16000), samplerate=16000, channels=1, dtype="float32")
     sd.wait()
-    m = whisper.load_model("small")
-    r = m.transcribe(a[:, 0], language="ko", initial_prompt="강아지, 판다, 거북이, 토끼, 기린, 코끼리 순서로 찾아 줘.")
+    if asr == "qwen":
+        try:
+            t0 = time.time()
+            text = qwen_asr(a[:, 0]).strip()
+            print(f"[음성] Qwen3-ASR ({time.time() - t0:.1f}초) 들은 말: {text}", flush=True)
+            return text
+        except Exception as e:
+            print(f"[음성] Qwen3-ASR 실패 ({type(e).__name__}: {str(e)[:120]}) -> Whisper 로", flush=True)
+    import whisper
+    wdir = os.path.join(HERE, "models", "whisper")          # 12/03: 전달용 폴더에 모델을 같이 넣음 (인터넷 없이)
+    m = whisper.load_model("small", download_root=wdir if os.path.exists(os.path.join(wdir, "small.pt")) else None)
+    r = m.transcribe(a[:, 0], language="ko", initial_prompt=HINT)
     text = r["text"].strip()
     print(f"[음성] 들은 말: {text}", flush=True)
     return text
@@ -84,7 +116,11 @@ class Station:
         self.speaker.start()
         self.state, self.code, self.buf = "", "", ""
         self.stop = False
+        self.order, self.kseq = [], []           # 12/03: 말한 순서, 지금까지 눌린 동물 키
+        from door_open import DoorOpener
+        self.door = DoorOpener.from_args(a)
         name = time.strftime("station_%Y%m%d_%H%M%S")
+        os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
         self.det_log = open(os.path.join(HERE, "logs", name + "_detect.jsonl"), "w", encoding="utf-8")
         print("기록:", self.det_log.name, flush=True)
 
@@ -159,13 +195,66 @@ class Station:
             if ok:
                 self.code = ""
 
+    # ---------- 12/03 동물 키 (피코) ----------
+    def keys_loop(self):
+        if self.a.keys_serial:
+            import serial
+            ser = serial.Serial(self.a.keys_serial, 115200, timeout=0.5)
+            print(f"[키] 피코 USB {self.a.keys_serial} 연결", flush=True)
+            while not self.stop:
+                line = ser.readline().decode(errors="replace").strip()
+                if line.startswith("KEY "):              # "KEY 3 panda 1 회"
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        self.animal_key(parts[2])
+            return
+        last = None
+        while not self.stop:
+            try:
+                with urllib.request.urlopen(self.a.keys_url, timeout=1.5) as r:
+                    pr = json.loads(r.read()).get("presses", [])
+                if last is None:                          # 처음: 예전 기록은 건너뜀
+                    last = max([p["seq"] for p in pr], default=0)
+                for p in pr:
+                    if p["seq"] > last:
+                        last = p["seq"]
+                        self.animal_key(p["animal"])
+            except Exception:
+                time.sleep(0.5)
+            time.sleep(0.1)
+
+    def animal_key(self, animal):
+        print(f"\n[키] {animal} 눌림", flush=True)
+        try:
+            self.post("/key", {"animal": animal})
+        except Exception as e:
+            print("  로봇에 키 알리기 실패:", e, flush=True)
+        if not self.order:
+            return
+        self.kseq.append(animal)
+        print(f"[키] 지금까지 {self.kseq} / 말한 순서 {self.order}", flush=True)
+        if len(self.kseq) >= len(self.order):
+            ok = self.kseq == self.order
+            print(f"[확인] {'맞음' if ok else '틀림'}", flush=True)
+            try:
+                self.post("/result", {"ok": ok, "typed": ",".join(self.kseq)})
+            except Exception as e:
+                print("결과 보내기 실패:", e, flush=True)
+            if ok:
+                self.door.open()
+            self.kseq = []
+
     def run(self):
-        order = parse_order(listen() if self.a.voice else self.a.order)
+        order = parse_order(listen(asr=self.a.asr) if self.a.voice else self.a.order)
+        self.order = order
         if not order:
             print("동물 이름을 못 알아들음 -> --order 기린,강아지,코끼리 로 다시", flush=True)
             return
         print("[순서]", order, flush=True)
-        for t in (self.detect_loop, self.outbox_loop):
+        loops = [self.detect_loop, self.outbox_loop]
+        if self.a.keys_serial or self.a.keys_url:
+            loops.append(self.keys_loop)
+        for t in loops:
             threading.Thread(target=t, daemon=True).start()
         while True:
             try:
@@ -184,6 +273,11 @@ class Station:
                         self.key(FKEYS[k])
                 elif c in "1234":
                     self.key(c)
+                elif c.lower() == "r":
+                    self.kseq = []
+                    print("\n[키] 눌린 기록 지움", flush=True)
+                elif c.lower() == "o":
+                    self.door.open()
                 elif c.lower() == "q":
                     break
             time.sleep(0.01)
@@ -195,10 +289,16 @@ def main():
     ap.add_argument("--robot", default="192.168.137.4")
     ap.add_argument("--port", type=int, default=8093)
     ap.add_argument("--voice", action="store_true")
+    ap.add_argument("--asr", default="qwen", choices=["qwen", "whisper"], help="음성 인식: qwen = Qwen3-ASR 0.6B (기본, 더 정확), whisper = 예전 것")
     ap.add_argument("--order", default="")
-    ap.add_argument("--model", default=(os.path.join(HERE, "models", "animal_best.pt") if os.path.exists(os.path.join(HERE, "models", "animal_best.pt")) else "D:/aihand-ml/runs/animal_real/weights/best.pt"))
+    _m = os.path.join(HERE, "models", "animal_cards.pt")      # 12/03: 전달용 폴더면 옆 models/ 에서
+    ap.add_argument("--model", default=_m if os.path.exists(_m) else "D:/aihand-ml/runs/animal_real/weights/best.pt")
     ap.add_argument("--conf", type=float, default=0.5)
     ap.add_argument("--answer", default="", help="진짜 정답 비밀번호 (진행자가 정함). 없으면 로봇이 만든 번호와 비교")
+    ap.add_argument("--keys-serial", default="", help="12/03 동물 키 피코 USB 포트 (예 COM4)")
+    ap.add_argument("--keys-url", default="", help="12/03 동물 키 피코 주소 http://<피코IP>/keys")
+    from door_open import add_args
+    add_args(ap)
     a = ap.parse_args()
     if not a.voice and not a.order:
         ap.error("--voice 또는 --order 가 필요")
