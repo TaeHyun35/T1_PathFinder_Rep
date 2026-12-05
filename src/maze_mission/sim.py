@@ -12,7 +12,20 @@ from lidar import Scan
 
 CELL_W, CELL_H = 0.75, 0.90          # 실제 바닥 3.0 x 2.7 m 를 4 x 3 칸으로 나눈 크기
 ROBOT_R = 0.13                       # 부딪힘 판정 반지름 (몸통)
-HAND_REACH = 0.06                    # 손끝이 몸통 앞보다 더 나온 길이 (부딪힘 판정 보조)
+HAND_TIP = 0.31                      # 12/03: 회전 중심~손끝 (실측 제자리 회전 지름 0.617 m 의 반). 예전 0.19 는 너무 짧았음
+HAND_REACH = HAND_TIP - ROBOT_R      # 손끝이 몸통 앞보다 더 나온 길이
+HAND_BASE = 0.09                     # 손이 시작하는 곳 (몸통 앞끝)
+HAND_HALF_W = 0.045                  # 손 폭 9 cm 의 반
+CAM_X = 0.23                         # 카메라: 몸 중심 앞
+BOARD_HALF = 0.085                   # 키 판 폭 19 cm 의 반 - 손 여유 1 cm
+
+# 12/03 실제 미로 (팀 그림 그대로, 크기만 2.4 x 1.8 m). 4 x 3 칸, 한 칸 0.6 m. y 위쪽 = 그림 위쪽.
+# 출발 = 왼쪽 위 칸, 아래쪽을 봄. 문 = 오른쪽 위 칸의 오른쪽 벽.
+REAL_W, REAL_H, REAL_CELL = 2.4, 1.8, 0.6
+REAL_INNER = [((0.6, 0.6), (0.6, 1.8)),     # 출발 칸 오른쪽 세로벽 (위 두 칸)
+              ((0.6, 1.2), (1.8, 1.2)),     # 가운데 가로벽
+              ((1.8, 0.6), (1.8, 1.2)),     # 오른쪽 가운데 세로벽
+              ((1.2, 0.0), (1.2, 0.6))]     # 아래 가운데 세로벽
 
 
 def seg_hit(px, py, dx, dy, s):
@@ -35,19 +48,31 @@ def point_seg_dist(px, py, s):
 
 
 class World:
-    def __init__(self, cfg, seed=1, cols=4, rows=3):
+    def __init__(self, cfg, seed=1, cols=4, rows=3, layout="random"):
         self.cfg, self.rng = cfg, random.Random(seed)
-        self.cols, self.rows = cols, rows
-        self.W, self.H = cols * CELL_W, rows * CELL_H
-        self._maze()
+        self.cols, self.rows, self.layout = cols, rows, layout
+        if layout == "real":
+            self.W, self.H = REAL_W, REAL_H
+            self.start = (0.30, REAL_H - 0.20)                     # 12/03: 왼쪽 위 칸, 아래쪽을 봄 (몸 중심이 위 벽에서 20 cm)
+            self.start_th = -math.pi / 2
+            self._real_maze()
+        else:
+            self.W, self.H = cols * CELL_W, rows * CELL_H
+            self.start = (CELL_W / 2, CELL_H / 2)
+            self._maze()
         self._props()
-        self.x, self.y, self.th = CELL_W / 2, CELL_H / 2, 0.0       # 출발: 왼쪽 아래 칸, 오른쪽(+x)을 봄
+        self.x, self.y = self.start                                 # 출발 칸 가운데, 오른쪽(+x)을 봄
+        self.th = getattr(self, "start_th", 0.0)
+        self.hand_hits, self.hand_tag, self.hand_min = 0, {}, 9.9   # 12/03: 손이 벽에 닿은 횟수 / 다닐 때 손~벽 가장 가까운 거리
+        self._hmin_try = 9.9
         self.cmd = (0.0, 0.0, 0.0)
         self.t, self.bumps, self.trace = 0.0, 0, []
         self.tag, self.bump_tag = "", {}
         self.v_scale = 1 + self.rng.uniform(-0.12, 0.12)            # 바퀴 속도 오차
         self.w_scale = 1 + self.rng.uniform(-0.15, 0.15)            # 회전 속도 오차
         self.w_bias = self.rng.uniform(-0.04, 0.04)                 # 직진할 때 한쪽으로 휘는 것 (rad/s)
+        self.vy_scale = self.rng.uniform(0.55, 0.95)                # 12/03 밤: 옆으로 가기 효율 (실제 뒷바퀴 헛돎)
+        self.vy_twist = self.rng.uniform(-0.6, 0.6)                 # 옆으로 갈 때 몸이 돌아가는 정도 (rad/s per m/s)
 
     # ---------- 미로 ----------
     def _maze(self):
@@ -89,21 +114,44 @@ class World:
         self.room = [((-m, -m), (W + m, -m)), ((W + m, -m), (W + m, H + m)), ((W + m, H + m), (-m, H + m)), ((-m, H + m), (-m, -m))]
         self.door_open = False
 
+    def _real_maze(self):
+        W, H = self.W, self.H
+        self.walls = list(REAL_INNER)
+        self.door = ((W, H - REAL_CELL), (W, H))
+        self.walls += [((0, 0), (W, 0)), ((W, 0), (W, H - REAL_CELL)), ((0, H), (W, H)), ((0, 0), (0, H))]
+        m = 1.5
+        self.room = [((-m, -m), (W + m, -m)), ((W + m, -m), (W + m, H + m)), ((W + m, H + m), (-m, H + m)), ((-m, H + m), (-m, -m))]
+        self.door_open = False
+
     def all_walls(self):
         return self.walls + self.room + ([] if self.door_open else [self.door])
 
     def _props(self):
         rng, cfg = self.rng, self.cfg
         W, H = self.W, self.H
-        # 키패드: 오른쪽 위 칸의 오른쪽 바깥 벽 안쪽, 문 옆
-        self.keypad = {"x": W - 0.005, "y": H - CELL_H / 2, "nx": -1.0, "ny": 0.0}
-        self.markers = [
-            {"id": cfg["mission"]["keypad_marker"], "x": W - 0.005, "y": H - CELL_H / 2, "nx": -1.0, "ny": 0.0, "w": 0.10},
-            {"id": cfg["mission"]["door_marker"], "x": W - CELL_W / 2, "y": H - 0.005, "nx": 0.0, "ny": -1.0, "w": 0.10},
-        ]
+        if self.layout == "real":
+            # 실제 미로: 출구 마커(2번)와 문 마커 모두 문 안쪽 면 (문 위 카메라가 보는 곳 = 문 앞)
+            self.keypad = {"x": W - 0.005, "y": H - REAL_CELL / 2, "nx": -1.0, "ny": 0.0}
+            self.markers = [
+                {"id": cfg["mission"]["keypad_marker"], "x": W - 0.005, "y": H - REAL_CELL / 2, "nx": -1.0, "ny": 0.0, "w": 0.10},
+                {"id": cfg["mission"]["door_marker"], "x": W - 0.005, "y": H - REAL_CELL / 2 + 0.15, "nx": -1.0, "ny": 0.0, "w": 0.10},
+            ]
+        else:
+            # 키패드: 오른쪽 위 칸의 오른쪽 바깥 벽 안쪽, 문 옆
+            self.keypad = {"x": W - 0.005, "y": H - CELL_H / 2, "nx": -1.0, "ny": 0.0}
+            self.markers = [
+                {"id": cfg["mission"]["keypad_marker"], "x": W - 0.005, "y": H - CELL_H / 2, "nx": -1.0, "ny": 0.0, "w": 0.10},
+                {"id": cfg["mission"]["door_marker"], "x": W - CELL_W / 2, "y": H - 0.005, "nx": 0.0, "ny": -1.0, "w": 0.10},
+            ]
         # 동물 카드: 키패드/문이 없는 벽면에 하나씩
         faces = []
-        for s in self.walls:
+        segs = []
+        for s in self.walls:                            # 실제 미로: 긴 벽은 칸 길이(0.6 m)로 잘라 칸마다 카드 자리 하나
+            (x1, y1), (x2, y2) = s
+            k = max(1, round(math.hypot(x2 - x1, y2 - y1) / REAL_CELL)) if self.layout == "real" else 1
+            for i in range(k):
+                segs.append(((x1 + (x2 - x1) * i / k, y1 + (y2 - y1) * i / k), (x1 + (x2 - x1) * (i + 1) / k, y1 + (y2 - y1) * (i + 1) / k)))
+        for s in segs:
             (x1, y1), (x2, y2) = s
             mx, my = (x1 + x2) / 2, (y1 + y2) / 2
             L = math.hypot(x2 - x1, y2 - y1)
@@ -112,12 +160,23 @@ class World:
                 fx, fy = mx + sgn * nx * 0.005, my + sgn * ny * 0.005
                 inside = 0.05 < fx < W - 0.05 and 0.05 < fy < H - 0.05
                 near_kp = math.hypot(fx - self.keypad["x"], fy - self.keypad["y"]) < 0.3
-                if inside and not near_kp and math.hypot(fx - CELL_W / 2, fy - CELL_H / 2) > 0.45:
+                if inside and not near_kp and math.hypot(fx - self.start[0], fy - self.start[1]) > 0.45:
+                    if self.layout == "real":                # 12/03 밤: 붙이는 자리 무작위 (벽면 위 아무 데나, 모서리 8 cm 안쪽)
+                        L_ = math.hypot(x2 - x1, y2 - y1)
+                        t_ = rng.uniform(0.10, L_ - 0.10) / L_      # 12/04: 판 폭 19 cm -> 판 가운데는 모서리 벽에서 10 cm 이상 (실제로도 판이 들어갈 자리)
+                        fx = x1 + (x2 - x1) * t_ + sgn * nx * 0.005
+                        fy = y1 + (y2 - y1) * t_ + sgn * ny * 0.005
                     faces.append((fx, fy, sgn * nx, sgn * ny))
         rng.shuffle(faces)
         names = list(cfg["animals"].keys())
         rng.shuffle(names)
         n = min(len(names), cfg["mission"].get("cards", cfg["mission"]["expect"]))
+        if self.layout == "real":                   # 12/03 밤: 판(19 cm)끼리 겹치지 않게 카드 사이 25 cm 이상
+            pick = []
+            for f in faces:
+                if all(math.hypot(f[0] - g[0], f[1] - g[1]) > 0.25 for g in pick):
+                    pick.append(f)
+            faces = pick
         self.cards = [{"label": names[i], "digit": str(rng.randint(1, 4)), "x": f[0], "y": f[1], "nx": f[2], "ny": f[3]}
                       for i, f in enumerate(faces[:n])]
         if not cfg["mission"].get("fixed_order"):       # 말한 순서 (음성 대신): 붙은 카드 중 expect 개
@@ -131,8 +190,8 @@ class World:
             vx, vy, w = self.cmd
             noise = self.rng.gauss(0, 0.02)
             vx *= self.v_scale * (1 + noise)
-            vy *= self.v_scale * (1 + noise)
-            w = w * self.w_scale + (self.w_bias if abs(vx) > 0.01 else 0.0)
+            vy *= self.v_scale * (1 + noise) * getattr(self, "vy_scale", 1.0)
+            w = w * self.w_scale + (self.w_bias if abs(vx) > 0.01 else 0.0) + getattr(self, "vy_twist", 0.0) * vy
             nth = self.th + w * h
             c, s = math.cos(self.th), math.sin(self.th)
             nx = self.x + (vx * c - vy * s) * h
@@ -140,27 +199,49 @@ class World:
             if self._collide(nx, ny, nth):
                 self.bumps += 1
                 self.bump_tag[self.tag] = self.bump_tag.get(self.tag, 0) + 1
+                if self._hmin_try < 0.003:
+                    self.hand_hits += 1
+                    self.hand_tag[self.tag] = self.hand_tag.get(self.tag, 0) + 1
                 self.th = nth if not self._collide(self.x, self.y, nth) else self.th
             else:
                 self.x, self.y, self.th = nx, ny, nth
+                if not self.tag.startswith(("PUSH", "SHOW", "WAIT_DOOR", "BREAKOUT", "CLOSE", "CENTER")):   # 누르기/문 앞은 일부러 가까이 감
+                    self.hand_min = min(self.hand_min, self._hmin_try)
             self.t += h
         self.trace.append((self.t, self.x, self.y, self.th))
 
     def _collide(self, x, y, th):
-        hx, hy = x + math.cos(th) * (ROBOT_R + HAND_REACH), y + math.sin(th) * (ROBOT_R + HAND_REACH)
+        """몸통(원) 또는 손(앞으로 뻗은 막대, 폭 9 cm)이 벽에 닿으면 True. 손이 닿은 것은 따로 셈"""
+        c, s_ = math.cos(th), math.sin(th)
+        hand = [(x + c * d, y + s_ * d) for d in (HAND_BASE, (HAND_BASE + HAND_TIP) / 2, HAND_TIP - 0.02)]
+        tip = (x + c * HAND_TIP, y + s_ * HAND_TIP)
+        body_hit, hmin = False, 9.9
         for s in self.all_walls():
-            if point_seg_dist(x, y, s) < ROBOT_R or point_seg_dist(hx, hy, s) < 0.005:
-                return True
-        return False
+            if point_seg_dist(x, y, s) < ROBOT_R:
+                body_hit = True
+            for px, py in hand:
+                hmin = min(hmin, point_seg_dist(px, py, s) - HAND_HALF_W)
+            hmin = min(hmin, point_seg_dist(tip[0], tip[1], s))
+        self._hmin_try = hmin
+        return body_hit or hmin < 0.003
 
     def card_at_finger(self):
         """11/27 카드 키 누르기 시험: 손끝에 가장 가까운 카드 (이름, 손끝~카드 거리 m)"""
-        hx = self.x + math.cos(self.th) * (ROBOT_R + HAND_REACH)
-        hy = self.y + math.sin(self.th) * (ROBOT_R + HAND_REACH)
+        hx = self.x + math.cos(self.th) * HAND_TIP
+        hy = self.y + math.sin(self.th) * HAND_TIP
         best = min(self.cards, key=lambda c: math.hypot(c["x"] - hx, c["y"] - hy))
+        if self.layout == "real":
+            # 12/03 밤: 1안 = 카드마다 폭 19 cm 판, 판 어디를 밀어도 키가 눌림 -> 판 밖으로 벗어난 거리 (0 = 판 위)
+            dx, dy = hx - best["x"], hy - best["y"]
+            lat = abs(dx * -best["ny"] + dy * best["nx"])
+            dep = dx * best["nx"] + dy * best["ny"]               # 벽에서 바깥으로 (+)
+            off = math.hypot(max(0.0, lat - BOARD_HALF), max(0.0, dep - 0.03))
+            return best["label"], round(off, 3), round(math.hypot(dx, dy), 3)
         return best["label"], round(math.hypot(best["x"] - hx, best["y"] - hy), 3)
 
     def outside(self):
+        if self.layout == "real":
+            return self.x > self.W + 0.25
         return self.y > self.H + 0.25
 
     def los(self, x, y, tx, ty):
@@ -236,7 +317,8 @@ class SimVision:
 
     def _view(self, o):
         w = self.w
-        dx, dy = o["x"] - w.x, o["y"] - w.y
+        cx0 = CAM_X if getattr(w, "layout", "") == "real" else 0.0      # 12/03 밤: 카메라 = 몸 중심 앞 23 cm
+        dx, dy = o["x"] - (w.x + math.cos(w.th) * cx0), o["y"] - (w.y + math.sin(w.th) * cx0)
         d = math.hypot(dx, dy)
         if d > 1.6 or d < 0.08:
             return None
@@ -246,7 +328,7 @@ class SimVision:
         inc = math.degrees(math.acos(max(-1, min(1, (-dx * o["nx"] - dy * o["ny"]) / d))))
         if inc > 65:
             return None
-        if not w.los(w.x, w.y, o["x"] + o["nx"] * 0.02, o["y"] + o["ny"] * 0.02):
+        if not w.los(w.x + math.cos(w.th) * cx0, w.y + math.sin(w.th) * cx0, o["x"] + o["nx"] * 0.02, o["y"] + o["ny"] * 0.02):
             return None
         return d, 0.5 - bearing / self.fov
 
@@ -309,6 +391,11 @@ class SimHand:
     def open(self):
         pass
 
+    def digit(self, d):
+        """12/03: 손가락으로 숫자 보여 주기 (0 = 주먹). 시뮬은 보여 준 숫자를 기록만"""
+        if d:
+            self.w.shown = getattr(self.w, "shown", "") + str(d)
+
     def press(self, finger, angle=None, sleep=None):
         w, kp = self.w, self.w.keypad
         # 키패드 기준 좌표: 벽까지 거리, 옆 오차
@@ -358,7 +445,7 @@ def draw(world, path, title=""):
     kp = world.keypad
     ax.plot(kp["x"], kp["y"], "D", color="#8e44ad", ms=11, label="키패드")
     ax.set_aspect("equal")
-    ax.set_xlim(-0.2, world.W + 0.2)
+    ax.set_xlim(-0.2, world.W + 0.6)
     ax.set_ylim(-0.2, world.H + 0.6)
     ax.set_title(title, fontsize=11)
     ax.legend(loc="upper left", fontsize=9)

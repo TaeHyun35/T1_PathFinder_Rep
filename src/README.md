@@ -1,17 +1,8 @@
 # src — 코드
 
-주제가 확정되면 모듈별 폴더를 추가합니다. 예:
+| 폴더 | 내용 |
+|---|---|
+| [`maze_mission/`](maze_mission/README.md) | 미로 탈출 미션 전체 코드: 로봇(라즈베리파이) 주행 · 손 · 카메라, 노트북 스테이션(음성 · 카드 인식 · 키 · 문), 피코, 2D 시뮬 |
 
-```
-src/
-├── firmware/     # MCU(ESP32/Arduino) 서보·센서 제어
-├── perception/   # 카메라, 손·물체 인식
-├── control/      # 관절 매핑, 그립 제어
-└── learning/     # 데이터 수집, 학습·추론
-```
-
-각 폴더에는 실행 방법을 적은 `README.md`를 둡니다.
-
-## 지금 있는 폴더
-
-- `maze_mission/`: 미로 탈출 미션 전체 코드 (라이다 벽 따라가기, 동물 찾기, 키패드 누르기, 문 스테이션, 피코 문, 2D 시뮬레이션). 실행 방법은 그 폴더 README.
+팀원 노트북에서 바로 실행하는 묶음은 [`handoff/maze_robot/`](../handoff/maze_robot/README.md)에 있습니다.
+예전 실험 코드(VR 원격 조종, 음성 집기, 11/28 시연 도구)는 [`archive/`](../archive/README.md)로 옮겼습니다.

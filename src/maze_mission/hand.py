@@ -51,6 +51,14 @@ class MicrobitHand:
         self.send(self.cfg["open"])
         sleep(self.cfg["move_ms"] / 1000 + 0.15)
 
+    def digit(self, n):
+        """11/29: 손가락 n 개 펴기 (1 검지, 2 +중지, 3 +약지, 4 +새끼), 0 = 주먹. 엄지는 접음.
+        펴기 = config open, 접기 = config curl (내일 hand_digits.py 로 각도 맞춤)"""
+        op = list(self.cfg["open"])
+        cu = list(self.cfg.get("curl", [130, 20, 20, 20, 20]))
+        pose = [cu[0]] + [op[i] if (i <= n) else cu[i] for i in range(1, 5)]
+        return self.send(pose)
+
     def close(self):
         try:
             self.open()
@@ -65,6 +73,9 @@ class NoHand:
 
     def open(self):
         pass
+
+    def digit(self, n):
+        print(f"(손 없음) 손가락 {n}개")
 
     def press(self, finger, angle=None, sleep=time.sleep):
         self.pressed.append(finger)

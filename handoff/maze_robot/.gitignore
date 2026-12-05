@@ -5,3 +5,4 @@ reports/
 pc/models/qwen3-asr-0.6b/
 pc/models/whisper/
 __pycache__/
+pi/logs/
